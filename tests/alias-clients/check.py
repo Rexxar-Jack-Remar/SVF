@@ -129,7 +129,8 @@ def main():
             vfs_pts = base / "vfs.pts"
             run([cfg.wpa, "-vfspta", f"-write-ander={ander_pts}", f"-write-vfs={vfs_pts}", bc])
             assert b"---VERSIONED---" not in ander_pts.read_bytes()
-            assert b"---VERSIONED---" in vfs_pts.read_bytes()
+            assert b"VFS-CLIENT-1\n" in vfs_pts.read_bytes()
+            assert b"---VERSIONED---" not in vfs_pts.read_bytes()
             for pta in ("ander", "vfspta"):
                 read_args = [f"-read-ander={ander_pts}"]
                 if pta == "vfspta":

@@ -46,7 +46,7 @@ wpa=Release-build/bin/wpa
 
 ### 一次 VFS 分析导出两份 PTA 结果
 
-VFS 初始化时会运行 Andersen。下面的第一条命令先将这次 Andersen 的结果写入 `program.ander.pts`，再将 VFS 的版本化结果写入 `program.vfs.pts`。两个文件都只保存 PTA 数据。后两条命令用同一份 bitcode 读回结果，再构建 client 模型。
+VFS 初始化时会运行 Andersen。下面的第一条命令先将这次 Andersen 的结果写入 `program.ander.pts`，再将用于 UAF 和 taint 的 VFS 结果写入 `program.vfs.pts`。VFS 只保存非空的最终指向集、节点映射和字段元数据，相同指向集合并存储。使用新版 `-read-vfs` 前需重新导出旧的 VFS 文件。两个文件都只保存 PTA 数据。后两条命令用同一份 bitcode 读回结果，再构建 client 模型。
 
 ```bash
 "$wpa" -vfspta -write-ander=program.ander.pts -write-vfs=program.vfs.pts program.bc
