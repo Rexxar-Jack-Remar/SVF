@@ -44,6 +44,19 @@ wpa=Release-build/bin/wpa
 
 从 bitcode 启动时选择一种 PTA，例如 `-ander` 或 `-vfspta`。快照包含规范化对象池、分组范围、SVF NodeID 映射、控制流、值依赖、事件、API 模型结果和位置。保存采用同目录临时文件和原子替换。回放从该文件恢复完整输入，可在独立进程或另一台有相同后端的机器上运行。
 
+### 一次 VFS 分析导出两份 PTA 结果
+
+VFS 初始化时会运行 Andersen。下面的第一条命令先将这次 Andersen 的结果写入 `program.ander.pts`，再将 VFS 的版本化结果写入 `program.vfs.pts`。两个文件都只保存 PTA 数据。后两条命令用同一份 bitcode 读回结果，再构建 client 模型。
+
+```bash
+"$wpa" -vfspta -write-ander=program.ander.pts -write-vfs=program.vfs.pts program.bc
+
+"$wpa" -ander -read-ander=program.ander.pts -alias-client=uaf program.bc
+"$wpa" -vfspta -read-ander=program.ander.pts -read-vfs=program.vfs.pts -alias-client=uaf program.bc
+```
+
+PTA 文件使用 SVF 的数值节点编号，请用相同 bitcode、相同构建版本和相同分析选项导出与读回。更新到固定外部函数克隆顺序的版本后，应重新导出旧的 `.pts`。VFS 读回两份文件时仍需构建 IR 并初始化分析。旧命令 `-vfspta -write-ander=FILE` 仍将最终的 VFS 结果保存到单个文件。
+
 `cpu` 使用规范化集合求交，`cuda` 使用隐式三角索引。`bitmap` 使用 Bitmap 的预构建 alias matrix，`pestrie` 使用 Pestrie 的持久化索引。后两者调用随 WPA 一起构建的 indexer 和原始 `IQuery::IsAlias`，源码取自 `gpu4pta` 提交 `21d73b4` 的 `pestrie/src`，保留原文件头。默认在每次调用中构建并加载这两个索引。指定 `-client-index-cache` 可按规范化输入内容和实现版本复用已写入的索引。`baseline_index` 记录当次的构建或加载状态。
 
 ## 查询与分析语义
@@ -84,11 +97,11 @@ stderr 的 `CLIENT_METRICS` JSON 包含耗时、查询数、事件数及结果�
 
 ```bash
 python3 tests/alias-clients/check.py --wpa Release-build/bin/wpa \
-  --llvm-bin /data/gzn-data/llvm-16.0.4.obj/bin --backends cpu cuda bitmap pestrie svf
+  --llvm-bin /data/gzn-data/llvm-16.0.4.obj/bin --backends cpu cuda bitmap pestrie
 cmake --build Release-build --target client-gpu-tiles
 Release-build/bin/client-gpu-tiles
 python3 tests/alias-clients/benchmark.py program.bc --live-pta ander \
-  --wpa Release-build/bin/wpa --backends cpu cuda bitmap pestrie svf --output live-runs
+  --wpa Release-build/bin/wpa --backends cpu cuda bitmap pestrie --output live-runs
 python3 tests/alias-clients/benchmark.py program.snapshot \
   --wpa Release-build/bin/wpa --output replay-runs --repeats 3
 ```
@@ -97,13 +110,22 @@ python3 tests/alias-clients/benchmark.py program.snapshot \
 
 ## 批量端到端实验
 
-`tests/alias-clients/end_to_end.py` 接收一个只包含 `.bc` 文件的目录，默认运行 UAF 和 taint 两个 client 以及 `svf`、`cpu`、`cuda`、`bitmap`、`pestrie` 五个后端。每次运行在项目根目录的 `work/<run-name>/` 下保存配置、实际命令、标准输出、标准错误、报告、快照、可选基线索引和 `results.csv`。CSV 同时记录 `client_s`、`total_s`、峰值 RSS、超时、退出状态、报告摘要和命令字符串。
+`tests/alias-clients/end_to_end.py` 接收一个只包含 `.bc` 文件的目录，默认运行 UAF 和 taint 两个 client 以及 `cpu`、`cuda`、`bitmap`、`pestrie` 四个后端。每次运行在项目根目录的 `work/<run-name>/` 下保存配置、实际命令、标准输出、标准错误、报告、PTA 文件、可选基线索引和 `results.csv`。CSV 同时记录 `client_s`、`total_s`、峰值 RSS、超时、退出状态、报告摘要和命令字符串。
 
 `results.csv` 和 `commands.jsonl` 会在启动时写入表头或创建文件，每完成一个准备阶段或 client/backend 任务就立即刷新一条记录，长时间实验可以直接查看当前进度。
 
 每个 `wpa` 子进程启动前，终端会打印完整命令并用分隔线包围，便于实时确认当前执行项。
 
-默认会为每个 `.bc` 生成一次快照准备记录。只做 live 端到端测量时可以关闭准备阶段：
+默认 `--prepare` 对每个 bitcode 单独导出 PTA，文件保存在本轮的 `pta/` 目录。每个 client/backend 从同一份 bitcode 和 PTA 文件启动，重新构建自己的模型。UAF 使用控制流、释放和读写事件；taint 使用控制流、数据依赖、读写及 source/sink。显式使用 WPA 的 `-client-save` 仍生成可供两个 client 回放的完整模型。
+
+`--pta ander` 只导出 Andersen。选择 `--pta vfspta` 或 `--pta both` 时只启动一次 VFS 来导出配套的 Andersen 和 VFS 文件；前者仅测量 VFS client，后者分别测量两种 PTA 的 client。准备失败时，脚本保留失败记录并跳过该 bitcode 的回放。使用 `--no-prepare` 可逐个配置从 bitcode 重新求解 PTA。
+
+| 要测的阶段 | CSV 口径（秒） |
+| --- | --- |
+| 每个 bitcode 的一次性准备 | `prepare` 行的 `wall_s` 为整个导出进程用时。`ir_s` 为 IR 准备，`pta_export_s` 为各段文件写入，`pta_compute_s` 为 PTA 阶段扣除写文件，含初始化、求解与收尾。双导出时这行包含两个 PTA。 |
+| 读回和初始化 | `mode=pta-readback` 的 client 行中，`pta_s` 为整个 PTA 恢复阶段，`pta_restore_s` 包含读文件、恢复 points-to 和相应调用图更新，剩余时间记录为 `pta_init_finalize_s`。`ir_s` 单列。 |
+| 完整 client | `client_s` 从选定 client 开始建模计到报告关闭，包括后端索引、查询、求解和报告。`wall_s` 是该次命令的外部时间，读回模式包含 IR 与 PTA 恢复。新进程直接求解到报告的实测时间可从 `--no-prepare` 的 `wall_s` 取得。 |
+
 
 ```bash
 python3 tests/alias-clients/end_to_end.py build/bench-inputs \
@@ -115,7 +137,7 @@ python3 tests/alias-clients/end_to_end.py build/bench-inputs \
 ```bash
 python3 tests/alias-clients/end_to_end.py build/bench-inputs \
   --wpa Release-build/bin/wpa --pta ander \
-  --backends svf cpu cuda bitmap pestrie \
+  --backends cpu cuda bitmap pestrie \
   --repeats 1 --timeout-s 900 --memory-limit-gb 24
 ```
 
@@ -123,7 +145,7 @@ python3 tests/alias-clients/end_to_end.py build/bench-inputs \
 
 ```json
 {
-  "backends": ["svf", "cpu", "cuda"],
+  "backends": ["cpu", "cuda"],
   "clients": ["uaf", "taint"],
   "pta": "ander",
   "repeats": 1,
@@ -140,7 +162,7 @@ python3 tests/alias-clients/end_to_end.py build/bench-inputs \
   --config work/e2e.json
 ```
 
-`svf` 需要 live PTA，因此配置包含 `svf` 时必须指定 bitcode 目录和 `--pta`。内存限制使用 Linux `RLIMIT_AS`，设置为 0 表示不限制。Bitmap/Pestrie 的索引缓存默认关闭，开启 `reuse_index_cache` 后写入当前 run 目录。
+旧 JSON 配置中的 `svf` 会被跳过；至少需启用一个批量实验后端。内存限制使用 Linux `RLIMIT_AS`，设置为 0 表示不限制。Bitmap/Pestrie 的索引缓存默认关闭，开启 `reuse_index_cache` 后写入当前 run 目录。
 
 跨设备复现实验时，需要准备相同版本的 `wpa` 可执行文件和 `.bc` 输入文件。`work/<run-name>/config.json` 可以作为配置模板，命令行中覆盖原设备路径，并使用新的 run name：
 

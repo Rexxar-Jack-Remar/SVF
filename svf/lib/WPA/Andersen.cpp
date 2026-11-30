@@ -157,8 +157,11 @@ void AndersenBase::analyze()
 void AndersenBase::readPtsFromFile(const std::string& filename)
 {
     initialize();
-    if (!filename.empty())
-        this->readFromFile(filename);
+    if (!filename.empty() && !this->readFromFile(filename))
+    {
+        SVFUtil::errs() << "cannot read Andersen input " << filename << "\n";
+        std::exit(EXIT_FAILURE);
+    }
     finalize();
 }
 

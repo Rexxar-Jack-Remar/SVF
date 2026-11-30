@@ -29,15 +29,60 @@
 #include "SVF-LLVM/LLVMUtil.h"
 #include "SVF-LLVM/SVFIRBuilder.h"
 #include "WPA/WPAPass.h"
+#include "WPA/VersionedFlowSensitive.h"
 #include "Util/CommandLine.h"
 #include "Util/Options.h"
 #include "SVFIR/SVFFileSystem.h"
 #include "clients/Driver.h"
+#include "MemoryModel/PTAFileTimer.h"
+#include "llvm/Support/JSON.h"
+#include <filesystem>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 
 using namespace llvm;
 using namespace std;
 using namespace SVF;
+
+static bool validateVFSFiles(const vector<string>& modules)
+{
+    const auto& readVFS = VersionedFlowSensitive::ReadVFS();
+    const auto& writeVFS = VersionedFlowSensitive::WriteVFS();
+    if (readVFS.empty() && writeVFS.empty())
+        return true;
+    if (!Options::PASelected(PointerAnalysis::VFS_WPA) || clients::replaying())
+    {
+        llvm::errs() << "-read-vfs and -write-vfs require a -vfspta run\n";
+        return false;
+    }
+    if ((!readVFS.empty() && !writeVFS.empty()) ||
+        (!Options::ReadAnder().empty() && !Options::WriteAnder().empty()))
+    {
+        llvm::errs() << "select either reading or writing for each PTA\n";
+        return false;
+    }
+    vector<string> paths = modules;
+    for (const auto& path : {Options::ReadAnder(), Options::WriteAnder(), readVFS, writeVFS})
+    {
+        if (path.empty())
+            continue;
+        for (const auto& prior : paths)
+        {
+            std::error_code ec;
+            if (std::filesystem::weakly_canonical(std::filesystem::absolute(path)) ==
+                std::filesystem::weakly_canonical(std::filesystem::absolute(prior)) ||
+                std::filesystem::equivalent(prior, path, ec))
+            {
+                llvm::errs() << "Andersen, VFS and module paths must be distinct: " << path << '\n';
+                return false;
+            }
+        }
+        paths.push_back(path);
+    }
+    return true;
+}
 
 int main(int argc, char** argv)
 {
@@ -45,6 +90,8 @@ int main(int argc, char** argv)
     auto moduleNameVec =
         OptionBase::parseOptions(argc, argv, "Whole Program Points-to Analysis",
                                  "[options] <input-bitcode...>");
+    if (!validateVFSFiles(moduleNameVec))
+        return 1;
 
     if (clients::requested())
     {
@@ -88,12 +135,26 @@ int main(int argc, char** argv)
     double irSeconds = clients::seconds(start);
     WPAPass wpa;
     wpa.runOnModule(pag);
+    double ptaSeconds = clients::seconds(ptaStart);
+    if (PTAFileTimer::writeSeconds || PTAFileTimer::restoreSeconds)
+    {
+        llvm::json::Object phases{{"ir_s", irSeconds}, {"pta_s", ptaSeconds},
+                                  {"pta_export_s", PTAFileTimer::writeSeconds},
+                                  {"pta_restore_s", PTAFileTimer::restoreSeconds}};
+#ifdef __linux__
+        struct rusage usage;
+        if (!getrusage(RUSAGE_SELF, &usage))
+            phases["wpa_peak_rss_bytes"] = int64_t(usage.ru_maxrss) * 1024;
+#endif
+        llvm::errs() << "PTA_FILE_METRICS "
+                     << llvm::formatv("{0}", llvm::json::Value(std::move(phases))) << "\n";
+    }
 
     if (clients::requested())
     {
         auto* pta = SVFUtil::dyn_cast<BVDataPTAImpl>(wpa.singleAnalysis());
         if (!pta) clients::fail("this client requires a bit-vector PTA");
-        clients::run(pta, start, irSeconds, clients::seconds(ptaStart));
+        clients::run(pta, start, irSeconds, ptaSeconds);
     }
 
     LLVMModuleSet::releaseLLVMModuleSet();

@@ -19,6 +19,7 @@
 #include "WPA/FlowSensitive.h"
 #include "WPA/WPAFSSolver.h"
 #include "MemoryModel/PointsTo.h"
+#include "Util/CommandLine.h"
 
 namespace SVF
 {
@@ -52,6 +53,10 @@ public:
 
     /// Constructor
     VersionedFlowSensitive(SVFIR *_pag, PTATY type = VFS_WPA);
+
+    static const Option<std::string> WriteVFS;
+    static const Option<std::string> ReadVFS;
+    void analyze() override;
 
     /// Initialize analysis
     virtual void initialize() override;

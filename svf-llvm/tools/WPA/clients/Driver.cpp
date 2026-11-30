@@ -66,7 +66,11 @@ void run(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
 {
     auto start = Clock::now();
     Times t;
-    Model m = replaying() ? load(input()) : extract(*pta, t);
+    // Explicit client snapshots remain replayable by either checker.
+    ModelKind kind = client() == "uaf" ? ModelKind::Uaf : ModelKind::Taint;
+    if (!output().empty())
+        kind = ModelKind::Both;
+    Model m = replaying() ? load(input()) : extract(*pta, kind, t);
     double loading = replaying() ? seconds(start) : 0;
     if (pta && verify())
     {

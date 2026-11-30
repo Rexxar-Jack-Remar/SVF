@@ -31,6 +31,7 @@
 
 #include "MemoryModel/PointerAnalysisImpl.h"
 #include "Util/Options.h"
+#include "MemoryModel/PTAFileTimer.h"
 #include <fstream>
 #include <sstream>
 
@@ -161,13 +162,13 @@ void BVDataPTAImpl::remapPointsToSets(void)
 
 void BVDataPTAImpl::writeObjVarToFile(const string& filename)
 {
+    PTAFileTimer timer(PTAFileTimer::writeSeconds);
     outs() << "Storing ObjVar to '" << filename << "'...";
-    error_code err;
     std::fstream f(filename.c_str(), std::ios_base::out);
     if (!f.good())
     {
-        outs() << "  error opening file for writing!\n";
-        return;
+        errs() << "cannot open PTA output " << filename << "\n";
+        std::exit(EXIT_FAILURE);
     }
 
     // Write BaseNodes insensitivity to file
@@ -186,13 +187,12 @@ void BVDataPTAImpl::writeObjVarToFile(const string& filename)
     f << "------\n";
 
     f.close();
-    if (f.good())
+    if (!f)
     {
-        outs() << "\n";
-        return;
+        errs() << "error writing PTA output " << filename << "\n";
+        std::exit(EXIT_FAILURE);
     }
-
-
+    outs() << "\n";
 }
 
 void BVDataPTAImpl::writePtsResultToFile(std::fstream& f)
@@ -245,15 +245,15 @@ void BVDataPTAImpl::writeGepObjVarMapToFile(std::fstream& f)
  */
 void BVDataPTAImpl::writeToFile(const string& filename)
 {
+    PTAFileTimer timer(PTAFileTimer::writeSeconds);
 
     outs() << "Storing pointer analysis results to '" << filename << "'...";
 
-    error_code err;
     std::fstream f(filename.c_str(), std::ios_base::app);
     if (!f.good())
     {
-        outs() << "  error opening file for writing!\n";
-        return;
+        errs() << "cannot open PTA output " << filename << "\n";
+        std::exit(EXIT_FAILURE);
     }
 
     writePtsResultToFile(f);
@@ -279,11 +279,12 @@ void BVDataPTAImpl::writeToFile(const string& filename)
 
     // Job finish and close file
     f.close();
-    if (f.good())
+    if (!f)
     {
-        outs() << "\n";
-        return;
+        errs() << "error writing PTA output " << filename << "\n";
+        std::exit(EXIT_FAILURE);
     }
+    outs() << "\n";
 }
 
 void BVDataPTAImpl::readPtsResultFromFile(std::ifstream& F)
@@ -404,6 +405,7 @@ void BVDataPTAImpl::readAndSetObjFieldSensitivity(std::ifstream& F, const std::s
  */
 bool BVDataPTAImpl::readFromFile(const string& filename)
 {
+    PTAFileTimer timer(PTAFileTimer::restoreSeconds);
 
     outs() << "Loading pointer analysis results from '" << filename << "'...";
 

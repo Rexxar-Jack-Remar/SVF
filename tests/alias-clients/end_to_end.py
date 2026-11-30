@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run complete UAF and taint clients over a directory of LLVM bitcode files.
 
-Every invocation writes its configuration, commands, logs, reports, snapshots,
+Every invocation writes its configuration, commands, logs, reports, PTA files,
 optional baseline indexes, and results.csv below the repository work/ directory.
 """
 
@@ -24,7 +24,7 @@ from typing import Any
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-BACKENDS = ("svf", "cpu", "cuda", "bitmap", "pestrie")
+BACKENDS = ("cpu", "cuda", "bitmap", "pestrie")
 CLIENTS = ("uaf", "taint")
 CSV_FIELDS = [
     "record_type",
@@ -74,7 +74,13 @@ CSV_FIELDS = [
     "stdout_path",
     "stderr_path",
     "report_path",
-    "snapshot_path",
+    "mode",
+    "ander_path",
+    "vfs_path",
+    "pta_compute_s",
+    "pta_export_s",
+    "pta_restore_s",
+    "pta_init_finalize_s",
     "index_cache_path",
 ]
 
@@ -86,7 +92,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("input_dir", type=pathlib.Path)
     parser.add_argument("--config", type=pathlib.Path)
     parser.add_argument("--wpa", type=pathlib.Path)
-    parser.add_argument("--pta", choices=("ander", "vfspta"))
+    parser.add_argument("--pta", choices=("ander", "vfspta", "both"))
     parser.add_argument("--clients", nargs="+", choices=CLIENTS)
     parser.add_argument("--backends", nargs="+", choices=BACKENDS)
     parser.add_argument("--repeats", type=int)
@@ -99,7 +105,7 @@ def parse_args() -> argparse.Namespace:
         "--prepare",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="run the per-bitcode snapshot preparation pass",
+        help="export PTA once per bitcode and restore it for every client run (default)",
     )
     parser.add_argument(
         "--reuse-index-cache",
@@ -140,8 +146,16 @@ def effective_config(args: argparse.Namespace, config: dict[str, Any]) -> dict[s
         value = getattr(args, name)
         return value if value is not None else config.get(name, default)
 
-    backends = list(choose("backends", list(BACKENDS)))
-    clients = list(choose("clients", list(CLIENTS)))
+    backends = list(dict.fromkeys(choose("backends", BACKENDS)))
+    if "svf" in backends:
+        print("Skipping svf from the saved backend selection.", file=sys.stderr)
+        backends = [b for b in backends if b != "svf"]
+    clients = list(dict.fromkeys(choose("clients", CLIENTS)))
+    if not backends or not clients:
+        raise ValueError("select at least one enabled backend and client")
+    pta = choose("pta", "ander")
+    if pta not in ("ander", "vfspta", "both"):
+        raise ValueError(f"unsupported PTA: {pta}")
     invalid_backends = sorted(set(backends) - set(BACKENDS))
     invalid_clients = sorted(set(clients) - set(CLIENTS))
     if invalid_backends:
@@ -160,7 +174,7 @@ def effective_config(args: argparse.Namespace, config: dict[str, Any]) -> dict[s
     wpa = choose("wpa", str(REPO_ROOT / "Release-build/bin/wpa"))
     return {
         "wpa": str(resolve_path(pathlib.Path(wpa), pathlib.Path.cwd())),
-        "pta": choose("pta", "ander"),
+        "pta": pta,
         "clients": clients,
         "backends": backends,
         "repeats": repeats,
@@ -203,6 +217,7 @@ def execute(
     timeout_s: float,
     memory_limit_bytes: int,
 ) -> dict[str, Any]:
+    run_dir = stdout_path.parent.parent
     started = time.perf_counter()
     status = "ok"
     exit_code: int | None = None
@@ -211,6 +226,8 @@ def execute(
     with stdout_path.open("w") as stdout, stderr_path.open("w") as stderr:
         process = subprocess.Popen(
             command,
+            cwd=run_dir,
+            env={**os.environ, "TMPDIR": str(run_dir / "tmp")},
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
@@ -227,7 +244,11 @@ def execute(
         except subprocess.TimeoutExpired:
             status = "timeout"
             os.killpg(process.pid, signal.SIGKILL)
+            exit_code = process.wait()
+        except KeyboardInterrupt:
+            os.killpg(process.pid, signal.SIGKILL)
             process.wait()
+            raise
     return {
         "status": status,
         "exit_code": exit_code,
@@ -238,23 +259,13 @@ def execute(
 
 def read_metric(path: pathlib.Path, prefix: str) -> dict[str, Any] | None:
     values = []
-    for line in path.read_text(errors="replace").splitlines():
-        if line.startswith(prefix):
-            values.append(json.loads(line[len(prefix) :]))
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            if line.startswith(prefix):
+                values.append(json.loads(line[len(prefix) :]))
     if len(values) != 1:
         return None
     return values[0]
-
-
-def merge_metric(row: dict[str, Any], metric: dict[str, Any]) -> None:
-    for key, value in metric.items():
-        target = "graph_candidates_s" if key == "graph_s" else key
-        if target in row:
-            row[target] = value
-
-
-def blank_row() -> dict[str, Any]:
-    return {field: "" for field in CSV_FIELDS}
 
 
 def command_text(command: list[str]) -> str:
@@ -266,6 +277,111 @@ def announce_command(command: list[str]) -> None:
     print(separator, flush=True)
     print(f"command: {command_text(command)}", flush=True)
     print(separator, flush=True)
+
+
+def run_bitcode(bitcode, settings, run_dir):
+    stem = bitcode.stem
+    ptas = ["ander", "vfspta"] if settings["pta"] == "both" else [settings["pta"]]
+    prepare = settings["prepare"]
+    ander = run_dir / "pta" / f"{stem}.ander.pts"
+    vfs = run_dir / "pta" / f"{stem}.vfs.pts"
+    common = {
+        "bitcode": str(bitcode),
+        "timeout_s": settings["timeout_s"],
+        "memory_limit_bytes": settings["memory_limit_bytes"],
+    }
+
+    def run(label, args, **fields):
+        command = [settings["wpa"], *args, str(bitcode)]
+        stdout = run_dir / "logs" / f"{label}.stdout.log"
+        stderr = run_dir / "logs" / f"{label}.stderr.log"
+        announce_command(command)
+        result = execute(command, stdout, stderr, common["timeout_s"], common["memory_limit_bytes"])
+        row = {
+            **common, **fields, **result,
+            "command": command_text(command),
+            "stdout_path": str(stdout),
+            "stderr_path": str(stderr),
+        }
+        if result["status"] == "ok":
+            if prepare:
+                phases = read_metric(stderr, "PTA_FILE_METRICS ")
+                if phases:
+                    row.update(phases)
+                else:
+                    row["status"] = "missing_pta_metrics"
+            if fields["record_type"] == "client":
+                metrics = read_metric(stderr, "CLIENT_METRICS ")
+                if metrics:
+                    row.update({k: v for k, v in metrics.items() if k in CSV_FIELDS and k != "mode"})
+                else:
+                    row["status"] = "missing_client_metrics"
+        return row
+
+    if prepare:
+        export_pta = ptas[-1]
+        args = ["-" + export_pta, f"-write-ander={ander}"]
+        files = [ander]
+        if export_pta == "vfspta":
+            args.append(f"-write-vfs={vfs}")
+            files.append(vfs)
+        row = run(
+            f"{stem}.prepare", args, record_type="prepare", mode="pta-export",
+            pta=export_pta, ander_path=str(ander), vfs_path=str(vfs) if vfs in files else "",
+        )
+        if row["status"] == "ok":
+            row["pta_compute_s"] = row["pta_s"] - row["pta_export_s"]
+            if not all(p.is_file() and p.stat().st_size for p in files):
+                row["status"] = "missing_pta_file"
+        yield row
+        if row["status"] != "ok":
+            return
+
+    for pta in ptas:
+        reads = []
+        if prepare:
+            reads.append(f"-read-ander={ander}")
+            if pta == "vfspta":
+                reads.append(f"-read-vfs={vfs}")
+        for client in settings["clients"]:
+            reference = None
+            for repeat in range(1, settings["repeats"] + 1):
+                for backend in settings["backends"]:
+                    label = f"{stem}.{pta}.{client}.{backend}.r{repeat}"
+                    report = run_dir / "reports" / f"{label}.jsonl"
+                    args = [
+                        "-" + pta, *reads, f"-alias-client={client}", f"-client-backend={backend}",
+                        f"-client-device={settings['cuda_device']}",
+                        f"-client-tile={settings['tile']}", f"-client-report={report}",
+                    ]
+                    cache = ""
+                    if settings["reuse_index_cache"] and backend in ("bitmap", "pestrie"):
+                        cache = str(run_dir / "index-cache")
+                        args.append(f"-client-index-cache={cache}")
+                    row = run(
+                        label, args, record_type="client", client=client, backend=backend,
+                        repeat=repeat, pta=pta, mode="pta-readback" if prepare else "live-pta",
+                        ander_path=str(ander) if prepare else "",
+                        vfs_path=str(vfs) if prepare and pta == "vfspta" else "",
+                        index_cache_path=cache, report_path=str(report),
+                    )
+                    if row["status"] == "ok":
+                        if prepare:
+                            row["pta_init_finalize_s"] = row["pta_s"] - row["pta_restore_s"]
+                        else:
+                            row["pta_compute_s"] = row["pta_s"]
+                        if report.is_file():
+                            row["report_sha256"], row["report_bytes"] = digest(report)
+                            result = tuple(row[k] for k in ("report_sha256", "candidates", "pairs", "hits", "reports"))
+                            if reference is None:
+                                reference = result
+                            row["reference_sha256"] = reference[0]
+                            row["report_match"] = reference[0] == result[0]
+                            if reference != result:
+                                row["status"] = "report_mismatch" if not row["report_match"] else "counts_mismatch"
+                        else:
+                            row["status"] = "missing_report"
+                    yield row
 
 
 def main() -> int:
@@ -288,10 +404,12 @@ def main() -> int:
 
     work_root = REPO_ROOT / "work"
     run_dir = work_root / safe_name(settings["run_name"])
-    if run_dir.exists():
+    try:
+        run_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
         print(f"error: run directory already exists: {run_dir}", file=sys.stderr)
         return 2
-    for name in ("logs", "reports", "snapshots", "index-cache"):
+    for name in ("logs", "reports", "pta", "tmp", "index-cache"):
         (run_dir / name).mkdir(parents=True, exist_ok=True)
 
     metadata = {
@@ -302,132 +420,23 @@ def main() -> int:
     }
     (run_dir / "config.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
-    rows: list[dict[str, Any]] = []
-    references: dict[tuple[str, str, int], str] = {}
     results = run_dir / "results.csv"
-    commands = run_dir / "commands.jsonl"
-    results_stream = results.open("w", newline="")
-    commands_stream = commands.open("w")
-    writer = csv.DictWriter(results_stream, fieldnames=CSV_FIELDS)
-    writer.writeheader()
-    results_stream.flush()
-
-    def add_row(row: dict[str, Any]) -> None:
-        rows.append(row)
-        writer.writerow(row)
-        results_stream.flush()
-        commands_stream.write(json.dumps({"command": row["command"]}) + "\n")
-        commands_stream.flush()
-
-    for bitcode in bitcodes:
-        stem = safe_name(bitcode.stem)
-        snapshot = run_dir / "snapshots" / f"{stem}.{settings['pta']}.snapshot"
-        if settings["prepare"]:
-            prepare_stdout = run_dir / "logs" / f"{stem}.prepare.stdout.log"
-            prepare_stderr = run_dir / "logs" / f"{stem}.prepare.stderr.log"
-            prepare_command = [
-                str(wpa),
-                f"-{settings['pta']}",
-                f"-client-save={snapshot}",
-                str(bitcode),
-            ]
-            announce_command(prepare_command)
-            execution = execute(
-                prepare_command,
-                prepare_stdout,
-                prepare_stderr,
-                settings["timeout_s"],
-                settings["memory_limit_bytes"],
-            )
-            metric = read_metric(prepare_stderr, "CLIENT_PREPARE ")
-            row = blank_row()
-            row.update(
-                {
-                    "record_type": "prepare",
-                    "bitcode": str(bitcode),
-                    "pta": settings["pta"],
-                    "command": command_text(prepare_command),
-                    "stdout_path": str(prepare_stdout),
-                    "stderr_path": str(prepare_stderr),
-                    "snapshot_path": str(snapshot),
-                    "timeout_s": settings["timeout_s"],
-                    "memory_limit_bytes": settings["memory_limit_bytes"],
-                    **execution,
-                }
-            )
-            if metric:
-                merge_metric(row, metric)
-            add_row(row)
-
-        for client in settings["clients"]:
-            for repeat in range(1, settings["repeats"] + 1):
-                key = (stem, client, repeat)
-                for backend in settings["backends"]:
-                    run_stem = f"{stem}.{client}.{backend}.r{repeat}"
-                    report = run_dir / "reports" / f"{run_stem}.jsonl"
-                    stdout_path = run_dir / "logs" / f"{run_stem}.stdout.log"
-                    stderr_path = run_dir / "logs" / f"{run_stem}.stderr.log"
-                    command = [
-                        str(wpa),
-                        f"-{settings['pta']}",
-                        f"-alias-client={client}",
-                        f"-client-backend={backend}",
-                        f"-client-device={settings['cuda_device']}",
-                        f"-client-tile={settings['tile']}",
-                        f"-client-report={report}",
-                        str(bitcode),
-                    ]
-                    index_cache = ""
-                    if settings["reuse_index_cache"] and backend in ("bitmap", "pestrie"):
-                        index_cache = str(run_dir / "index-cache")
-                        command.insert(-1, f"-client-index-cache={index_cache}")
-                    announce_command(command)
-                    execution = execute(
-                        command,
-                        stdout_path,
-                        stderr_path,
-                        settings["timeout_s"],
-                        settings["memory_limit_bytes"],
-                    )
-                    metric = read_metric(stderr_path, "CLIENT_METRICS ") or {}
-                    row = blank_row()
-                    row.update(
-                        {
-                            "record_type": "client",
-                            "bitcode": str(bitcode),
-                            "client": client,
-                            "backend": backend,
-                            "repeat": repeat,
-                            "pta": settings["pta"],
-                            "command": command_text(command),
-                            "stdout_path": str(stdout_path),
-                            "stderr_path": str(stderr_path),
-                            "report_path": str(report),
-                            "snapshot_path": str(snapshot) if settings["prepare"] else "",
-                            "index_cache_path": index_cache,
-                            "timeout_s": settings["timeout_s"],
-                            "memory_limit_bytes": settings["memory_limit_bytes"],
-                            **execution,
-                        }
-                    )
-                    merge_metric(row, metric)
-                    if report.is_file():
-                        row["report_sha256"], row["report_bytes"] = digest(report)
-                        reference = references.setdefault(key, row["report_sha256"])
-                        row["reference_sha256"] = reference
-                        row["report_match"] = row["report_sha256"] == reference
-                        if row["status"] == "ok" and not row["report_match"]:
-                            row["status"] = "report_mismatch"
-                    add_row(row)
-
-    results_stream.close()
-    commands_stream.close()
-
-    failed = [row for row in rows if row["status"] != "ok"]
+    records = failures = 0
+    with results.open("w", newline="") as stream, (run_dir / "commands.jsonl").open("w") as commands:
+        writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        stream.flush()
+        for bitcode in bitcodes:
+            for row in run_bitcode(bitcode, settings, run_dir):
+                writer.writerow(row)
+                stream.flush()
+                print(json.dumps({"command": row["command"]}), file=commands, flush=True)
+                records += 1
+                failures += row["status"] != "ok"
     print(f"run directory: {run_dir}")
     print(f"results: {results}")
-    print(f"records: {len(rows)}, failures: {len(failed)}")
-    return 1 if failed else 0
+    print(f"records: {records}, failures: {failures}")
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

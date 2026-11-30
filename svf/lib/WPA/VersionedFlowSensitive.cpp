@@ -10,6 +10,7 @@
 #include "WPA/Andersen.h"
 #include "WPA/VersionedFlowSensitive.h"
 #include "Util/Options.h"
+#include "MemoryModel/PTAFileTimer.h"
 #include "MemoryModel/PointsTo.h"
 #include <iostream>
 #include <queue>
@@ -20,6 +21,20 @@ using namespace SVF;
 
 const Version VersionedFlowSensitive::invalidVersion = 0;
 VersionedFlowSensitive *VersionedFlowSensitive::vfspta = nullptr;
+const Option<std::string> VersionedFlowSensitive::WriteVFS(
+    "write-vfs", "Write VFS points-to results (use -write-ander for the auxiliary Andersen results)", "");
+const Option<std::string> VersionedFlowSensitive::ReadVFS(
+    "read-vfs", "Load VFS points-to results (use -read-ander for the auxiliary Andersen results)", "");
+
+void VersionedFlowSensitive::analyze()
+{
+    if (!ReadVFS().empty())
+        readPtsFromFile(ReadVFS());
+    else if (!WriteVFS().empty())
+        solveAndwritePtsToFile(WriteVFS());
+    else
+        FlowSensitive::analyze();
+}
 
 VersionedVar VersionedFlowSensitive::atKey(NodeID var, Version version)
 {
@@ -965,13 +980,14 @@ void VersionedFlowSensitive::readPtsFromFile(const std::string& filename)
     /// Load the pts from file
     if(!filename.empty())
     {
+        PTAFileTimer timer(PTAFileTimer::restoreSeconds);
         SVFUtil::outs() << "Loading versioned pointer analysis results from '" << filename << "'...";
 
         std::ifstream F(filename.c_str());
         if (!F.is_open())
         {
-            SVFUtil::outs() << "  error opening file for reading!\n";
-            return ;
+            SVFUtil::errs() << "cannot open VFS input " << filename << "\n";
+            std::exit(EXIT_FAILURE);
         }
         readAndSetObjFieldSensitivity(F,"------");
 
@@ -1012,13 +1028,13 @@ void VersionedFlowSensitive::solveAndwritePtsToFile(const std::string& filename)
 
 void VersionedFlowSensitive::writeVersionedAnalysisResultToFile(const std::string& filename)
 {
+    PTAFileTimer timer(PTAFileTimer::writeSeconds);
     SVFUtil::outs() << "Storing Versioned Analysis Result to '" << filename << "'...";
-    std::error_code err;
     std::fstream f(filename.c_str(), std::ios_base::app);
     if (!f.good())
     {
-        SVFUtil::outs() << "  error opening file for writing!\n";
-        return;
+        SVFUtil::errs() << "cannot open VFS output " << filename << "\n";
+        std::exit(EXIT_FAILURE);
     }
 
     for (const VersionedFlowSensitive::LocVersionMap *lvm :
@@ -1055,11 +1071,12 @@ void VersionedFlowSensitive::writeVersionedAnalysisResultToFile(const std::strin
     f << "---VERSIONED---\n";
 
     f.close();
-    if (f.good())
+    if (!f)
     {
-        SVFUtil::outs() << "\n";
-        return;
+        SVFUtil::errs() << "error writing VFS output " << filename << "\n";
+        std::exit(EXIT_FAILURE);
     }
+    SVFUtil::outs() << "\n";
 }
 
 void VersionedFlowSensitive::readVersionedAnalysisResultFromFile(std::ifstream& F)

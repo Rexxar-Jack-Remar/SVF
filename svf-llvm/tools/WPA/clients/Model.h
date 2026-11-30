@@ -69,7 +69,8 @@ struct Times
     double gpuKernel = 0, gpuCopy = 0;
     uint64_t candidates = 0, pairs = 0, hits = 0, tiles = 0, reports = 0;
 };
-Model extract(SVF::BVDataPTAImpl&, Times&);
+enum class ModelKind { Uaf, Taint, Both };
+Model extract(SVF::BVDataPTAImpl&, ModelKind, Times&);
 void save(const Model&, const std::string&);
 Model load(const std::string&);
 void fail(const std::string&);

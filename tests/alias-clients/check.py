@@ -92,6 +92,16 @@ def main():
                         if tile == 7 and backend in ("bitmap","pestrie"):
                             assert parsed["baseline_index"] in ("loaded","none")
                         assert report.read_text() == reference, (client,name,backend,tile)
+                # The explicit -client-save above requests the full two-client model.
+                # The ordinary live path builds only the selected checker model.
+                split = client_metrics(run(opts + [f"-{cfg.pta}", bc]))
+                assert report.read_text() == reference
+                for field in ("candidates", "pairs", "hits", "reports"):
+                    assert split[field] == reference_metrics[field], (client, name, field)
+                if client == "uaf":
+                    assert split["sources"] == split["sinks"] == 0
+                else:
+                    assert split["frees"] == 0
                 if name == "reassign":
                     uses = [u for record in records for u in record["uses"]]
                     assert len(uses) == 1 and "/load" in uses[0][1], uses
@@ -114,6 +124,23 @@ def main():
                 actual = report.read_bytes()
                 assert actual and expected.setdefault(client, actual) == actual, (client,"function order")
         print("stable function-order reports", flush=True)
+        if cfg.pta == "vfspta":
+            ander_pts = base / "ander.pts"
+            vfs_pts = base / "vfs.pts"
+            run([cfg.wpa, "-vfspta", f"-write-ander={ander_pts}", f"-write-vfs={vfs_pts}", bc])
+            assert b"---VERSIONED---" not in ander_pts.read_bytes()
+            assert b"---VERSIONED---" in vfs_pts.read_bytes()
+            for pta in ("ander", "vfspta"):
+                read_args = [f"-read-ander={ander_pts}"]
+                if pta == "vfspta":
+                    read_args.append(f"-read-vfs={vfs_pts}")
+                for client in CASES:
+                    opts = [cfg.wpa, f"-{pta}", f"-alias-client={client}", f"-client-report={report}"]
+                    run(opts + [bc])
+                    live = report.read_bytes()
+                    run(opts + read_args + [bc])
+                    assert live and report.read_bytes() == live, (pta, client, "PTA readback")
+            print("paired Andersen and VFS exports", flush=True)
         replay = subprocess.run([cfg.wpa, "-alias-client=uaf", "-client-backend=svf",
                                  f"-client-load={snap}"], capture_output=True, text=True)
         assert replay.returncode and "svf backend requires a live PTA" in replay.stderr

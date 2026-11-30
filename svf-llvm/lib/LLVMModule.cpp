@@ -38,6 +38,7 @@
 #include "SVF-LLVM/SymbolTableBuilder.h"
 #include "MSSA/SVFGBuilder.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/ADT/MapVector.h"
 #include "SVF-LLVM/ObjTypeInference.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "SVF-LLVM/ICFGBuilder.h"
@@ -884,9 +885,12 @@ void LLVMModuleSet::collectExtFunAnnotations(const Module* mod)
 */
 void LLVMModuleSet::buildFunToFunMap()
 {
-    Set<const Function*> appFunDecls, appFunDefs, extFuncs, clonedFuncs;
+    // Clones are appended to the module and subsequently assigned SVF NodeIDs.
+    // Visit declarations in IR order so saved points-to IDs survive a fresh process.
+    std::vector<const Function*> appFunDecls;
+    Set<const Function*> extFuncs, clonedFuncs;
     OrderedSet<string> appFuncDeclNames, appFuncDefNames, extFunDefNames, intersectNames;
-    Map<const Function*, const Function*> extFuncs2ClonedFuncs;
+    llvm::MapVector<const Function*, const Function*> extFuncs2ClonedFuncs;
     Module* appModule = nullptr;
     Module* extModule = nullptr;
 
@@ -903,7 +907,7 @@ void LLVMModuleSet::buildFunToFunMap()
                 // main definition in app bc.
                 if (fun.getName().str() == "main")
                 {
-                    appFunDecls.insert(&fun);
+                    appFunDecls.push_back(&fun);
                     appFuncDeclNames.insert(fun.getName().str());
                 }
                 /// Keep svf_main() function and all the functions called in svf_main()
@@ -926,12 +930,11 @@ void LLVMModuleSet::buildFunToFunMap()
             {
                 if (fun.isDeclaration())
                 {
-                    appFunDecls.insert(&fun);
+                    appFunDecls.push_back(&fun);
                     appFuncDeclNames.insert(fun.getName().str());
                 }
                 else
                 {
-                    appFunDefs.insert(&fun);
                     appFuncDefNames.insert(fun.getName().str());
                 }
             }

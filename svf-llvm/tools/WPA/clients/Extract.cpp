@@ -15,11 +15,13 @@ namespace
 class Extractor
 {
 public:
-    explicit Extractor(SVF::BVDataPTAImpl& p) : pta(p) {}
+    Extractor(SVF::BVDataPTAImpl& p, ModelKind kind)
+        : pta(p), trackFlow(kind != ModelKind::Uaf), trackFrees(kind != ModelKind::Taint) {}
     Model run(Times& times);
 
 private:
     SVF::BVDataPTAImpl& pta;
+    const bool trackFlow, trackFrees;
     SVF::LLVMModuleSet* modules = SVF::LLVMModuleSet::getLLVMModuleSet();
     Model m;
     std::unordered_map<const Instruction*, Id> sites;
@@ -29,6 +31,8 @@ private:
     std::set<Id> pointers;
     Id newFlow(Id site)
     {
+        if (!trackFlow)
+            return Unknown;
         Id id = m.flow.size();
         m.flow.emplace_back();
         m.flowSite.push_back(site);
@@ -45,6 +49,8 @@ private:
 
 Id Extractor::value(const Value* v)
 {
+    if (!trackFlow)
+        return Unknown;
     auto it = values.find(v);
     if (it != values.end())
         return it->second;
@@ -135,7 +141,7 @@ void Extractor::external(const CallBase& c, StringRef name, Id s)
         port(m.writes, to, bytes);
     };
     auto returned = [&](unsigned i) {
-        if (i < c.arg_size() && !c.getType()->isVoidTy())
+        if (trackFlow && i < c.arg_size() && !c.getType()->isVoidTy())
         {
             Id from = value(arg(i)), to = value(&c);
             m.flow[from].push_back(to);
@@ -145,11 +151,13 @@ void Extractor::external(const CallBase& c, StringRef name, Id s)
     if (name == "free" || name == "cfree" || name.startswith("_ZdlPv") ||
         name.startswith("_ZdaPv"))
     {
-        port(m.frees, 0, 0);
+        if (trackFrees)
+            port(m.frees, 0, 0);
     }
     else if (name == "realloc")
     {
-        port(m.frees, 0, 0);
+        if (trackFrees)
+            port(m.frees, 0, 0);
         if (c.getType()->isPointerTy())
         {
             Id bytes = newFlow(s);
@@ -182,7 +190,8 @@ void Extractor::external(const CallBase& c, StringRef name, Id s)
              name == "gets")
     {
         Id source = newFlow(s);
-        m.sources.push_back({s, source});
+        if (trackFlow)
+            m.sources.push_back({s, source});
         port(m.writes,
              name == "fread" || name == "fgets" || name == "gets" ? 0 : 1,
              source);
@@ -194,7 +203,8 @@ void Extractor::external(const CallBase& c, StringRef name, Id s)
     {
         unsigned first = name.contains("fscanf") ? 2 : 1;
         Id source = newFlow(s);
-        m.sources.push_back({s, source});
+        if (trackFlow)
+            m.sources.push_back({s, source});
         for (unsigned i = first; i < c.arg_size(); ++i)
             port(m.writes, i, source);
     }
@@ -212,12 +222,14 @@ void Extractor::external(const CallBase& c, StringRef name, Id s)
     else if (name == "getenv" && c.getType()->isPointerTy())
     {
         Id source = newFlow(s);
-        m.sources.push_back({s, source});
+        if (trackFlow)
+            m.sources.push_back({s, source});
         m.writes.push_back({s, pointer(&c), source});
     }
     else if (name == "getchar" || name == "getc" || name == "fgetc")
     {
-        m.sources.push_back({s, value(&c)});
+        if (trackFlow)
+            m.sources.push_back({s, value(&c)});
     }
     else if (name == "system" || name == "popen" || name == "puts" ||
              name == "printf" || name == "fprintf" || name == "fwrite" ||
@@ -225,17 +237,19 @@ void Extractor::external(const CallBase& c, StringRef name, Id s)
              name == "send" || name == "execv" || name == "execve")
     {
         Id sink = newFlow(s);
-        m.sinks.push_back({s, sink});
+        if (trackFlow)
+            m.sinks.push_back({s, sink});
         unsigned i =
             (name == "write" || name == "send" || name == "fprintf") ? 1 : 0;
-        if (name == "putchar" && c.arg_size())
+        if (trackFlow && name == "putchar" && c.arg_size())
             m.flow[value(arg(0))].push_back(sink);
         port(m.reads, i, sink);
         if (name == "printf" || name == "fprintf")
         {
             for (unsigned j = i + 1; j < c.arg_size(); ++j)
             {
-                m.flow[value(arg(j))].push_back(sink);
+                if (trackFlow)
+                    m.flow[value(arg(j))].push_back(sink);
                 port(m.reads, j, sink);
             }
         }
@@ -250,13 +264,14 @@ void Extractor::external(const CallBase& c, StringRef name, Id s)
         {
             if (arg(i)->getType()->isMetadataTy())
                 continue;
-            m.flow[value(arg(i))].push_back(effect);
+            if (trackFlow)
+                m.flow[value(arg(i))].push_back(effect);
             if (!c.doesNotAccessMemory() && !c.onlyWritesMemory())
                 port(m.reads, i, effect);
             if (!c.doesNotAccessMemory() && !c.onlyReadsMemory())
                 port(m.writes, i, effect);
         }
-        if (!c.getType()->isVoidTy())
+        if (trackFlow && !c.getType()->isVoidTy())
         {
             Id dst = value(&c);
             m.flow[effect].push_back(dst);
@@ -298,18 +313,23 @@ void Extractor::call(const CallBase& c, Id s, const std::vector<Id>& next)
         }
         Id entry = sites.at(&target->getEntryBlock().front());
         m.cfg[block].push_back(m.sites[entry].block);
-        for (auto& formal : target->args())
+        if (trackFlow)
         {
-            if (formal.getArgNo() >= c.arg_size())
-                break;
-            Id src = value(c.getArgOperand(formal.getArgNo()));
-            Id dst = value(&formal);
-            m.flow[src].push_back(dst);
+            for (auto& formal : target->args())
+            {
+                if (formal.getArgNo() >= c.arg_size())
+                    break;
+                Id src = value(c.getArgOperand(formal.getArgNo()));
+                Id dst = value(&formal);
+                m.flow[src].push_back(dst);
+            }
         }
         for (const auto* ret : returns[target])
         {
             auto& out = m.cfg[m.sites[sites.at(ret)].block];
             out.insert(out.end(), next.begin(), next.end());
+            if (!trackFlow)
+                continue;
             if (const Value* v = ret->getReturnValue())
             {
                 Id src = value(v), dst = value(&c);
@@ -353,8 +373,11 @@ void Extractor::connect(const Instruction& inst)
     {
         Id result = value(rmw), combined = newFlow(s);
         m.reads.push_back({s, pointer(rmw->getPointerOperand()), result});
-        m.flow[value(rmw->getValOperand())].push_back(combined);
-        m.flow[result].push_back(combined);
+        if (trackFlow)
+        {
+            m.flow[value(rmw->getValOperand())].push_back(combined);
+            m.flow[result].push_back(combined);
+        }
         m.writes.push_back({s, pointer(rmw->getPointerOperand()), combined});
     }
     else if (auto cmp = dyn_cast<AtomicCmpXchgInst>(&inst))
@@ -363,7 +386,7 @@ void Extractor::connect(const Instruction& inst)
         m.reads.push_back({s, addr, value(cmp)});
         m.writes.push_back({s, addr, value(cmp->getNewValOperand())});
     }
-    else if (!inst.getType()->isVoidTy())
+    else if (trackFlow && !inst.getType()->isVoidTy())
     {
         Id dst = value(&inst);
         for (const Use& op : inst.operands())
@@ -428,8 +451,8 @@ Model Extractor::run(Times& times)
     return std::move(m);
 }
 } // namespace
-Model extract(SVF::BVDataPTAImpl& pta, Times& times)
+Model extract(SVF::BVDataPTAImpl& pta, ModelKind kind, Times& times)
 {
-    return Extractor(pta).run(times);
+    return Extractor(pta, kind).run(times);
 }
 } // namespace clients
