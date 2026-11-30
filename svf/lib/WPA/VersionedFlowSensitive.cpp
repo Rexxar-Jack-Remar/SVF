@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
-#include <unordered_map>
 #include <unistd.h>
 #include <queue>
 #include <thread>
@@ -26,9 +25,9 @@ using namespace SVF;
 const Version VersionedFlowSensitive::invalidVersion = 0;
 VersionedFlowSensitive *VersionedFlowSensitive::vfspta = nullptr;
 const Option<std::string> VersionedFlowSensitive::WriteVFS(
-    "write-vfs", "Write compact post-PTA client results (use -write-ander for the auxiliary Andersen results)", "");
+    "write-vfs", "Write VFS points-to results in Andersen file format (use -write-ander for the auxiliary Andersen results)", "");
 const Option<std::string> VersionedFlowSensitive::ReadVFS(
-    "read-vfs", "Load compact post-PTA client results (use -read-ander for the auxiliary Andersen results)", "");
+    "read-vfs", "Load VFS points-to results in Andersen file format (use -read-ander for the auxiliary Andersen results)", "");
 
 void VersionedFlowSensitive::analyze()
 {
@@ -982,7 +981,15 @@ void VersionedFlowSensitive::readPtsFromFile(const std::string& filename)
     /// Initialization for the Solver
     initialize();
     /// Load the pts from file
-    if(!filename.empty())
+    if (!ReadVFS().empty())
+    {
+        if (!readFromFile(filename))
+        {
+            SVFUtil::errs() << "cannot read VFS input " << filename << "\n";
+            std::exit(EXIT_FAILURE);
+        }
+    }
+    else if (!filename.empty())
     {
         PTAFileTimer timer(PTAFileTimer::restoreSeconds);
         SVFUtil::outs() << "Loading versioned pointer analysis results from '" << filename << "'...";
@@ -995,13 +1002,8 @@ void VersionedFlowSensitive::readPtsFromFile(const std::string& filename)
         }
         readAndSetObjFieldSensitivity(F,"------");
 
-        if (!ReadVFS().empty())
-            readClientPointsTo(F, filename);
-        else
-        {
-            readVersionedAnalysisResultFromFile(F);
-            readPtsResultFromFile(F);
-        }
+        readVersionedAnalysisResultFromFile(F);
+        readPtsResultFromFile(F);
 
         readGepObjVarMapFromFile(F);
 
@@ -1050,77 +1052,6 @@ void VersionedFlowSensitive::solveAndwritePtsToFile(const std::string& filename)
     }
     /// finalize the analysis
     finalize();
-}
-
-// In a -write-vfs file each nonempty set appears once, followed by the
-// pointers sharing it. Sorted IDs are stored as deltas within each list.
-void VersionedFlowSensitive::writePtsResultToFile(std::fstream& out)
-{
-    if (WriteVFS().empty()) return BVDataPTAImpl::writePtsResultToFile(out);
-
-    std::unordered_map<PointsTo, std::vector<NodeID>> groups;
-    for (const auto& entry : *pag)
-    {
-        const PointsTo& pts = getPts(entry.first);
-        if (!pts.empty()) groups[pts].push_back(entry.first);
-    }
-    out << "VFS-CLIENT-1\n" << groups.size() << '\n';
-    auto writeIDs = [&](std::vector<NodeID>& ids)
-    {
-        std::sort(ids.begin(), ids.end());
-        out << ids.size();
-        NodeID previous = 0;
-        for (NodeID id : ids)
-        {
-            out << ' ' << id - previous;
-            previous = id;
-        }
-        out << '\n';
-    };
-    std::vector<NodeID> objects;
-    for (auto& group : groups)
-    {
-        objects.assign(group.first.begin(), group.first.end());
-        writeIDs(objects);
-        writeIDs(group.second);
-    }
-}
-
-void VersionedFlowSensitive::readClientPointsTo(std::ifstream& in, const std::string& path)
-{
-    auto invalid = [&]()
-    {
-        SVFUtil::errs() << "invalid compact VFS file " << path << "; regenerate with -write-vfs\n";
-        std::exit(EXIT_FAILURE);
-    };
-    std::string marker;
-    if (!std::getline(in, marker) || marker != "VFS-CLIENT-1") invalid();
-    auto number = [&]() -> NodeID
-    {
-        uint64_t value;
-        if (!(in >> value) || value > UINT32_MAX) invalid();
-        return static_cast<NodeID>(value);
-    };
-    auto readIDs = [&](auto consume)
-    {
-        NodeID size = number(), id = 0;
-        if (!size) invalid();
-        for (NodeID i = 0; i < size; ++i)
-        {
-            NodeID delta = number();
-            if ((i && !delta) || delta > UINT32_MAX - id) invalid();
-            id += delta;
-            consume(id);
-        }
-    };
-    for (NodeID remaining = number(); remaining; --remaining)
-    {
-        PointsTo pts;
-        readIDs([&](NodeID obj) { pts.set(obj); });
-        readIDs([&](NodeID ptr) { getPTDataTy()->unionPts(ptr, pts); });
-    }
-    if (!(in >> marker) || marker != "------") invalid();
-    std::getline(in, marker); // Leave the stream at the first GEP record.
 }
 
 void VersionedFlowSensitive::writeVersionedAnalysisResultToFile(const std::string& filename)

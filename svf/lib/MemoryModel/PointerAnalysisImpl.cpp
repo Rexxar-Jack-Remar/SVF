@@ -306,7 +306,15 @@ void BVDataPTAImpl::readPtsResultFromFile(std::ifstream& F)
         if (line.at(0) == '[' || line == "---VERSIONED---") continue;
         if (line == "------")     break;
         size_t pos = line.find(delimiter1);
-        if (pos == string::npos)    break;
+        if (pos == string::npos)
+        {
+            if (line == "VFS-CLIENT-1")
+            {
+                errs() << "compact VFS input: regenerate the .vfs.pts file with -write-vfs\n";
+                std::exit(EXIT_FAILURE);
+            }
+            break;
+        }
         if (line.back() != '}')     break;
 
         // var

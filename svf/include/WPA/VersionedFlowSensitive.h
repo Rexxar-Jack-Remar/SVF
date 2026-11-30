@@ -188,10 +188,6 @@ private:
 
     void solveAndwritePtsToFile(const std::string& filename) override;
 
-    void writePtsResultToFile(std::fstream& out) override;
-
-    void readClientPointsTo(std::ifstream& in, const std::string& path);
-
     void writeVersionedAnalysisResultToFile(const std::string& filename);
 
     void readVersionedAnalysisResultFromFile(std::ifstream& F);

@@ -3,6 +3,7 @@
 import argparse
 import json
 import pathlib
+import re
 import subprocess
 import tempfile
 
@@ -128,9 +129,11 @@ def main():
             ander_pts = base / "ander.pts"
             vfs_pts = base / "vfs.pts"
             run([cfg.wpa, "-vfspta", f"-write-ander={ander_pts}", f"-write-vfs={vfs_pts}", bc])
-            assert b"---VERSIONED---" not in ander_pts.read_bytes()
-            assert b"VFS-CLIENT-1\n" in vfs_pts.read_bytes()
-            assert b"---VERSIONED---" not in vfs_pts.read_bytes()
+            for path in (ander_pts, vfs_pts):
+                _, points, _, _ = path.read_bytes().split(b"------\n")
+                rows = points.splitlines()
+                assert rows and all(re.fullmatch(rb"\d+ -> \{ (?:\d+ )* ?\}", row) for row in rows)
+                assert any(row.endswith(b"{  }") for row in rows), path
             for pta in ("ander", "vfspta"):
                 read_args = [f"-read-ander={ander_pts}"]
                 if pta == "vfspta":
