@@ -110,6 +110,15 @@ python3 tests/alias-clients/benchmark.py program.snapshot \
 
 ## 批量端到端实验
 
+对 `work/bc-in/` 中的 bitcode，先运行一次 `bash tests/export-pts.sh`，将 Andersen 和 VFS 结果导出到 `work/pta/`。随后可分别运行：
+
+```bash
+bash tests/run-uaf.sh
+bash tests/run-taint.sh
+```
+
+每个脚本先跑完全部程序的 Andersen，再跑 VFS。四个后端共用已导出的 PTA 文件。每个 client 的两种 PTA 数据写入同一个 `work/<client>-<时间戳>/results.csv`。自定义目录可设置 `BC_DIR` 和 `PTA_DIR`，其他实验参数可直接追加，例如 `bash tests/run-taint.sh --cuda-device 1 --repeats 3`。
+
 `tests/alias-clients/end_to_end.py` 接收一个只包含 `.bc` 文件的目录，默认运行 UAF 和 taint 两个 client 以及 `cpu`、`cuda`、`bitmap`、`pestrie` 四个后端。每次运行在项目根目录的 `work/<run-name>/` 下保存配置、实际命令、标准输出、标准错误、报告、PTA 文件、可选基线索引和 `results.csv`。CSV 同时记录 `client_s`、`total_s`、峰值 RSS、超时、退出状态、报告摘要和命令字符串。
 
 `results.csv` 和 `commands.jsonl` 会在启动时写入表头或创建文件，每完成一个准备阶段或 client/backend 任务就立即刷新一条记录，长时间实验可以直接查看当前进度。

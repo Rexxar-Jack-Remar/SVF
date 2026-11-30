@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import itertools
 import json
 import os
 import pathlib
@@ -93,6 +94,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=pathlib.Path)
     parser.add_argument("--wpa", type=pathlib.Path)
     parser.add_argument("--pta", choices=("ander", "vfspta", "both"))
+    parser.add_argument("--pta-dir", type=pathlib.Path,
+                        help="read existing NAME.ander.pts and NAME.vfs.pts files")
     parser.add_argument("--clients", nargs="+", choices=CLIENTS)
     parser.add_argument("--backends", nargs="+", choices=BACKENDS)
     parser.add_argument("--repeats", type=int)
@@ -172,6 +175,7 @@ def effective_config(args: argparse.Namespace, config: dict[str, Any]) -> dict[s
         raise ValueError("repeats, timeout, tile, and memory limit must be valid")
 
     wpa = choose("wpa", str(REPO_ROOT / "Release-build/bin/wpa"))
+    pta_dir = choose("pta_dir", None)
     return {
         "wpa": str(resolve_path(pathlib.Path(wpa), pathlib.Path.cwd())),
         "pta": pta,
@@ -183,7 +187,8 @@ def effective_config(args: argparse.Namespace, config: dict[str, Any]) -> dict[s
         "memory_limit_bytes": int(memory_limit_gb * (1024**3)),
         "tile": tile,
         "cuda_device": cuda_device,
-        "prepare": bool(choose("prepare", True)),
+        "prepare": not pta_dir and bool(choose("prepare", True)),
+        "pta_dir": str(pathlib.Path(pta_dir).expanduser().resolve()) if pta_dir else None,
         "reuse_index_cache": bool(choose("reuse_index_cache", False)),
         "run_name": choose(
             "run_name", datetime.now(timezone.utc).strftime("e2e-%Y%m%d-%H%M%S")
@@ -279,12 +284,13 @@ def announce_command(command: list[str]) -> None:
     print(separator, flush=True)
 
 
-def run_bitcode(bitcode, settings, run_dir):
+def run_bitcode(bitcode, settings, run_dir, ptas):
     stem = bitcode.stem
-    ptas = ["ander", "vfspta"] if settings["pta"] == "both" else [settings["pta"]]
     prepare = settings["prepare"]
-    ander = run_dir / "pta" / f"{stem}.ander.pts"
-    vfs = run_dir / "pta" / f"{stem}.vfs.pts"
+    readback = prepare or bool(settings["pta_dir"])
+    pta_dir = pathlib.Path(settings["pta_dir"]) if settings["pta_dir"] else run_dir / "pta"
+    ander = pta_dir / f"{stem}.ander.pts"
+    vfs = pta_dir / f"{stem}.vfs.pts"
     common = {
         "bitcode": str(bitcode),
         "timeout_s": settings["timeout_s"],
@@ -304,7 +310,7 @@ def run_bitcode(bitcode, settings, run_dir):
             "stderr_path": str(stderr),
         }
         if result["status"] == "ok":
-            if prepare:
+            if readback:
                 phases = read_metric(stderr, "PTA_FILE_METRICS ")
                 if phases:
                     row.update(phases)
@@ -339,7 +345,7 @@ def run_bitcode(bitcode, settings, run_dir):
 
     for pta in ptas:
         reads = []
-        if prepare:
+        if readback:
             reads.append(f"-read-ander={ander}")
             if pta == "vfspta":
                 reads.append(f"-read-vfs={vfs}")
@@ -360,13 +366,13 @@ def run_bitcode(bitcode, settings, run_dir):
                         args.append(f"-client-index-cache={cache}")
                     row = run(
                         label, args, record_type="client", client=client, backend=backend,
-                        repeat=repeat, pta=pta, mode="pta-readback" if prepare else "live-pta",
-                        ander_path=str(ander) if prepare else "",
-                        vfs_path=str(vfs) if prepare and pta == "vfspta" else "",
+                        repeat=repeat, pta=pta, mode="pta-readback" if readback else "live-pta",
+                        ander_path=str(ander) if readback else "",
+                        vfs_path=str(vfs) if readback and pta == "vfspta" else "",
                         index_cache_path=cache, report_path=str(report),
                     )
                     if row["status"] == "ok":
-                        if prepare:
+                        if readback:
                             row["pta_init_finalize_s"] = row["pta_s"] - row["pta_restore_s"]
                         else:
                             row["pta_compute_s"] = row["pta_s"]
@@ -398,6 +404,14 @@ def main() -> int:
         bitcodes = sorted(input_dir.glob("*.bc"))
         if not bitcodes:
             raise ValueError(f"no .bc files found in {input_dir}")
+        ptas = ["ander", "vfspta"] if settings["pta"] == "both" else [settings["pta"]]
+        if settings["pta_dir"]:
+            for bc in bitcodes:
+                suffixes = ["ander", "vfs"] if "vfspta" in ptas else ["ander"]
+                for suffix in suffixes:
+                    path = pathlib.Path(settings["pta_dir"]) / f"{bc.stem}.{suffix}.pts"
+                    if not path.is_file() or not path.stat().st_size:
+                        raise ValueError(f"missing or empty PTA file: {path}")
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -426,8 +440,11 @@ def main() -> int:
         writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
         writer.writeheader()
         stream.flush()
-        for bitcode in bitcodes:
-            for row in run_bitcode(bitcode, settings, run_dir):
+        # Pre-exported inputs can be processed in complete PTA passes. When
+        # preparing here, keep both analyses together to solve once per input.
+        batches = [[pta] for pta in ptas] if settings["pta_dir"] else [ptas]
+        for batch, bitcode in itertools.product(batches, bitcodes):
+            for row in run_bitcode(bitcode, settings, run_dir, batch):
                 writer.writerow(row)
                 stream.flush()
                 print(json.dumps({"command": row["command"]}), file=commands, flush=True)
