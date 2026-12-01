@@ -35,6 +35,7 @@ CSV_FIELDS = [
     "repeat",
     "pta",
     "status",
+    "error",
     "exit_code",
     "timed_out",
     "wall_s",
@@ -297,6 +298,29 @@ def run_bitcode(bitcode, settings, run_dir, ptas):
         "memory_limit_bytes": settings["memory_limit_bytes"],
     }
 
+    if settings["pta_dir"] and readback:
+        required = [ander]
+        if "vfspta" in ptas:
+            required.append(vfs)
+        missing = [path for path in required
+                   if not path.is_file() or not path.stat().st_size]
+        if missing:
+            yield {
+                **common,
+                "record_type": "pta",
+                "pta": ptas[0],
+                "status": "error",
+                "error": "missing or empty PTA file: " + ", ".join(map(str, missing)),
+                "mode": "pta-readback",
+                "ander_path": str(ander),
+                "vfs_path": str(vfs) if "vfspta" in ptas else "",
+                "command": "",
+                "stdout_path": "",
+                "stderr_path": "",
+                "report_path": "",
+            }
+            return
+
     def run(label, args, **fields):
         command = [settings["wpa"], *args, str(bitcode)]
         stdout = run_dir / "logs" / f"{label}.stdout.log"
@@ -405,13 +429,6 @@ def main() -> int:
         if not bitcodes:
             raise ValueError(f"no .bc files found in {input_dir}")
         ptas = ["ander", "vfspta"] if settings["pta"] == "both" else [settings["pta"]]
-        if settings["pta_dir"]:
-            for bc in bitcodes:
-                suffixes = ["ander", "vfs"] if "vfspta" in ptas else ["ander"]
-                for suffix in suffixes:
-                    path = pathlib.Path(settings["pta_dir"]) / f"{bc.stem}.{suffix}.pts"
-                    if not path.is_file() or not path.stat().st_size:
-                        raise ValueError(f"missing or empty PTA file: {path}")
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
