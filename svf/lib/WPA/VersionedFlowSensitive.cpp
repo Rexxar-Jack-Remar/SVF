@@ -1009,6 +1009,8 @@ void VersionedFlowSensitive::readPtsFromFile(const std::string& filename)
 
         readAndSetObjFieldSensitivity(F,"");
 
+        restoreSerializedSVFIRNodes();
+
         // Update callgraph
         updateCallGraph(pag->getIndirectCallsites());
 

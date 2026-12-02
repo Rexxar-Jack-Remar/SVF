@@ -88,6 +88,12 @@ public:
         ++numNodes;
     }
 
+    inline void increaseNumOfValAndNodes()
+    {
+        ++numValues;
+        ++numNodes;
+    }
+
 private:
     /// Builds a node ID allocator with the strategy specified on the command line.
     NodeIDAllocator(void);

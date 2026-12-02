@@ -148,6 +148,7 @@ public:
     virtual void readPtsResultFromFile(std::ifstream& f);
     virtual void readGepObjVarMapFromFile(std::ifstream& f);
     virtual void readAndSetObjFieldSensitivity(std::ifstream& f, const std::string& delimiterStr);
+    virtual void restoreSerializedSVFIRNodes();
     //@}
 
 protected:
@@ -208,10 +209,20 @@ protected:
     virtual void normalizePointsTo();
 
 private:
+    struct SerializedGepObj
+    {
+        NodeID base;
+        APOffset offset;
+        NodeID id;
+    };
+
     /// Points-to data
     std::unique_ptr<PTDataTy> ptD;
 
     PersistentPointsToCache<PointsTo> ptCache;
+
+    NodeBS serializedPtsRows;
+    std::vector<SerializedGepObj> serializedGepObjs;
 
 public:
     /// Interface expose to users of our pointer analysis, given Value infos

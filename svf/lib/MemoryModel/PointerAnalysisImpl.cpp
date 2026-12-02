@@ -298,6 +298,7 @@ void BVDataPTAImpl::readPtsResultFromFile(std::ifstream& F)
     string delimiter2 = " }";
     map<NodeID, string> nodePtsMap;
     map<string, PointsTo> strPtsMap;
+    serializedPtsRows.clear();
 
     while (F.good())
     {
@@ -319,6 +320,7 @@ void BVDataPTAImpl::readPtsResultFromFile(std::ifstream& F)
 
         // var
         NodeID var = atoi(line.substr(0, pos).c_str());
+        serializedPtsRows.set(var);
 
         // objs
         pos = pos + delimiter1.length();
@@ -351,23 +353,79 @@ void BVDataPTAImpl::readPtsResultFromFile(std::ifstream& F)
 
 void BVDataPTAImpl::readGepObjVarMapFromFile(std::ifstream& F)
 {
+    serializedGepObjs.clear();
     string line;
-    //read GepObjVarMap from file
-    SVFIR::NodeOffsetMap gepObjVarMap = pag->getGepObjNodeMap();
     while (F.good())
     {
         getline(F, line);
-        if (line == "------")     break;
-        // Parse a single line in the form of "ID baseNodeID offset"
+        if (line == "------") break;
+
         istringstream ss(line);
-        NodeID base;
-        size_t offset;
-        NodeID id;
-        ss >> base >> offset >>id;
-        SVFIR::NodeOffsetMap::const_iterator iter = gepObjVarMap.find(std::make_pair(base, offset));
-        if (iter == gepObjVarMap.end())
+        SerializedGepObj record{};
+        ss >> record.base >> record.offset >> record.id;
+        if (!ss || !ss.eof())
         {
-            SVFVar* node = pag->getGNode(base);
+            errs() << "invalid GEP object record in PTA input\n";
+            std::exit(EXIT_FAILURE);
+        }
+        serializedGepObjs.push_back(record);
+    }
+}
+
+void BVDataPTAImpl::restoreSerializedSVFIRNodes()
+{
+    // NodeOffsetMap is not ordered by the dependency between GEP nodes. Create
+    // each node only after its base object has been restored.
+    vector<SerializedGepObj> pending = serializedGepObjs;
+    while (!pending.empty())
+    {
+        const size_t before = pending.size();
+        vector<SerializedGepObj> deferred;
+        deferred.reserve(pending.size());
+
+        for (const SerializedGepObj& record : pending)
+        {
+            SVFIR::NodeOffsetMap& gepObjVarMap = pag->getGepObjNodeMap();
+            auto existing = gepObjVarMap.find({record.base, record.offset});
+            if (existing != gepObjVarMap.end())
+            {
+                if (existing->second != record.id)
+                {
+                    errs() << "incompatible GEP object IDs in PTA input: base "
+                           << record.base << ", offset " << record.offset
+                           << ", saved ID " << record.id << ", current ID "
+                           << existing->second << "\n";
+                    std::exit(EXIT_FAILURE);
+                }
+                continue;
+            }
+
+            if (!pag->hasGNode(record.base))
+            {
+                deferred.push_back(record);
+                continue;
+            }
+            if (pag->hasGNode(record.id))
+            {
+                errs() << "GEP object ID " << record.id
+                       << " already belongs to another node in PTA input"
+                       << " (base " << record.base << ", offset "
+                       << record.offset << ")";
+                for (const auto& current : gepObjVarMap)
+                {
+                    if (current.second == record.id)
+                    {
+                        errs() << "; current GEP base " << current.first.first
+                               << ", offset " << current.first.second;
+                        break;
+                    }
+                }
+                errs() << "; current node "
+                       << pag->getGNode(record.id)->toString() << "\n";
+                std::exit(EXIT_FAILURE);
+            }
+
+            SVFVar* node = pag->getGNode(record.base);
             const MemObj* obj = nullptr;
             if (GepObjVar* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(node))
                 obj = gepObjVar->getMemObj();
@@ -376,12 +434,32 @@ void BVDataPTAImpl::readGepObjVarMapFromFile(std::ifstream& F)
             else if (DummyObjVar* baseNode = SVFUtil::dyn_cast<DummyObjVar>(node))
                 obj = baseNode->getMemObj();
             else
-                assert(false && "new gep obj node kind?");
-            pag->addGepObjNode(obj, offset, id);
+            {
+                errs() << "invalid GEP object base node in PTA input\n";
+                std::exit(EXIT_FAILURE);
+            }
+            pag->addGepObjNode(obj, record.offset, record.id);
             NodeIDAllocator::get()->increaseNumOfObjAndNodes();
         }
 
+        if (deferred.size() == before)
+        {
+            errs() << "unresolvable GEP object dependency in PTA input\n";
+            std::exit(EXIT_FAILURE);
+        }
+        pending.swap(deferred);
+    }
 
+    // Andersen creates a DummyVal/DummyObj pair for an indirect allocator
+    // while solving. The object table above restores the DummyObj. Any saved
+    // points-to row still lacking a node is therefore the matching DummyVal.
+    for (const NodeID id : serializedPtsRows)
+    {
+        if (!pag->hasGNode(id))
+        {
+            pag->addDummyValNode(id);
+            NodeIDAllocator::get()->increaseNumOfValAndNodes();
+        }
     }
 }
 
@@ -399,6 +477,14 @@ void BVDataPTAImpl::readAndSetObjFieldSensitivity(std::ifstream& F, const std::s
         NodeID base;
         bool insensitive;
         ss >> base >> insensitive;
+
+        if (!pag->hasGNode(base))
+        {
+            // Restore a heap object created for an indirect allocator during
+            // solving. Such objects use the allocator call's pointer type.
+            pag->addDummyObjNode(base, SVFType::getSVFPtrType());
+            NodeIDAllocator::get()->increaseNumOfObjAndNodes();
+        }
 
         if (insensitive)
             setObjFieldInsensitive(base);
@@ -431,6 +517,8 @@ bool BVDataPTAImpl::readFromFile(const string& filename)
     readGepObjVarMapFromFile(F);
 
     readAndSetObjFieldSensitivity(F,"");
+
+    restoreSerializedSVFIRNodes();
 
     // Update callgraph
     updateCallGraph(pag->getIndirectCallsites());

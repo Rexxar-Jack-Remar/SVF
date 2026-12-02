@@ -380,13 +380,53 @@ void AndersenBase::heapAllocatorViaIndCall(const CallICFGNode* cs, NodePairSet &
     }
     else
     {
-        NodeID valNode = pag->addDummyValNode();
-        NodeID objNode = pag->addDummyObjNode(cs->getType());
-        addPts(valNode,objNode);
-        callsite2DummyValPN.insert(std::make_pair(cs,valNode));
-        consCG->addConstraintNode(new ConstraintNode(valNode),valNode);
-        consCG->addConstraintNode(new ConstraintNode(objNode),objNode);
-        srcret = valNode;
+        // A restored points-to snapshot already contains the DummyVal and
+        // DummyObj created for this indirect allocator. Reassociate that pair
+        // with the callsite before creating a new one. Restored nodes are the
+        // DummyVal nodes present in the SVFIR but absent from the constraint
+        // graph built before the snapshot was loaded.
+        NodeID restoredVal = 0;
+        const PointsTo& retPts = getPts(sccRepNode(cs_return->getId()));
+        for (auto nodeIt = pag->begin(), nodeEnd = pag->end();
+                nodeIt != nodeEnd && restoredVal == 0; ++nodeIt)
+        {
+            const NodeID candidate = nodeIt->first;
+            if (!SVFUtil::isa<DummyValVar>(nodeIt->second) ||
+                    consCG->hasGNode(candidate))
+                continue;
+
+            for (const NodeID obj : getPts(candidate))
+            {
+                if (retPts.test(obj) && pag->hasGNode(obj) &&
+                        SVFUtil::isa<DummyObjVar>(pag->getGNode(obj)))
+                {
+                    restoredVal = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (restoredVal != 0)
+        {
+            consCG->addConstraintNode(new ConstraintNode(restoredVal), restoredVal);
+            for (const NodeID obj : getPts(restoredVal))
+            {
+                if (!consCG->hasGNode(obj))
+                    consCG->addConstraintNode(new ConstraintNode(obj), obj);
+            }
+            callsite2DummyValPN.insert(std::make_pair(cs, restoredVal));
+            srcret = sccRepNode(restoredVal);
+        }
+        else
+        {
+            NodeID valNode = pag->addDummyValNode();
+            NodeID objNode = pag->addDummyObjNode(cs->getType());
+            addPts(valNode,objNode);
+            callsite2DummyValPN.insert(std::make_pair(cs,valNode));
+            consCG->addConstraintNode(new ConstraintNode(valNode),valNode);
+            consCG->addConstraintNode(new ConstraintNode(objNode),objNode);
+            srcret = valNode;
+        }
     }
 
     NodeID dstrec = sccRepNode(cs_return->getId());
