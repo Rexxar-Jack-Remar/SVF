@@ -8,14 +8,21 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
+#include <sstream>
 namespace clients
 {
 namespace
 {
 Option<std::string> client("alias-client", "Post-PTA client: uaf or taint", "");
-Option<std::string> backend("client-backend",
-                            "Query backend: cpu, cuda, bitmap, pestrie or svf (live PTA only)",
-                            "cpu");
+Option<std::string> backend(
+    "client-backend",
+    "Query backend: cpu, cuda, bitmap, pestrie or svf (live PTA only)", "cpu");
+Option<std::string> backends(
+    "client-backends", "Comma-separated query backends to run in one process",
+    "");
+Option<Id> repeats("client-repeats",
+                   "Number of repeated multi-backend client rounds", 1);
 Option<std::string> input("client-load", "Replay a complete client snapshot",
                           "");
 Option<std::string> output("client-save",
@@ -24,11 +31,88 @@ Option<std::string> output("client-save",
 Option<std::string> reports(
     "client-report", "Write JSON Lines reports to this file (default stdout)",
     "");
+Option<std::string> reportPrefix(
+    "client-report-prefix",
+    "Prefix for per-backend reports in multi-backend mode", "");
 Option<Id> device("client-device", "CUDA device ordinal", 0);
 Option<Id> tile("client-tile", "Maximum answers per query tile", 1048576);
 Option<bool> verify(
     "client-verify",
     "Compare every backend answer with the normalized CPU intersection", false);
+
+bool batching()
+{
+    return !backends().empty() || repeats() != 1 || !reportPrefix().empty();
+}
+
+std::vector<std::string> selectedBackends()
+{
+    if (!batching())
+        return {backend()};
+
+    std::vector<std::string> result;
+    std::set<std::string> seen;
+    std::istringstream stream(backends());
+    std::string name;
+    while (std::getline(stream, name, ','))
+    {
+        if (name.empty())
+            fail("client-backends contains an empty backend");
+        if (seen.insert(name).second)
+            result.push_back(name);
+    }
+    if (result.empty())
+        fail("select at least one client backend");
+    return result;
+}
+
+void validateBackend(const std::string& name)
+{
+    if (name != "cpu" && name != "cuda" && name != "bitmap" &&
+        name != "pestrie" && name != "svf")
+        fail("unknown query backend: " + name);
+    if (replaying() && name == "svf")
+        fail("svf backend requires a live PTA; use bitcode instead of "
+             "-client-load");
+}
+
+llvm::json::Object unknownCalls(const Model& model)
+{
+    llvm::json::Object result;
+    for (const auto& [name, count] : model.unknownCalls)
+        result[name] = int64_t(count);
+    return result;
+}
+
+void addPeakMemory(llvm::json::Object& metrics)
+{
+#ifdef __linux__
+    struct rusage usage;
+    if (!getrusage(RUSAGE_SELF, &usage))
+        metrics["wpa_peak_rss_bytes"] = int64_t(usage.ru_maxrss) * 1024;
+#endif
+}
+
+void verifyModel(const Model& model, SVF::BVDataPTAImpl* pta)
+{
+    if (!pta || !verify())
+        return;
+    for (auto a = model.index.pointerGroup.begin();
+         a != model.index.pointerGroup.end(); ++a)
+        for (auto b = a; b != model.index.pointerGroup.end(); ++b)
+        {
+            bool native = nativeMayAlias(*pta, a->first, b->first);
+            if (native != model.index.alias(a->second, b->second))
+                fail("snapshot differs from SVF alias at nodes " +
+                     std::to_string(a->first) + "," + std::to_string(b->first));
+        }
+}
+
+std::string batchReport(unsigned repeat, const std::string& name)
+{
+    return reportPrefix() + "." + name + ".r" + std::to_string(repeat) +
+           ".jsonl";
+}
 } // namespace
 bool requested()
 {
@@ -45,10 +129,21 @@ void validate(const std::vector<std::string>& modules)
         fail("select -alias-client=uaf or -alias-client=taint");
     if (!tile())
         fail("tile size must be positive");
+    if (!repeats())
+        fail("client-repeats must be positive");
     if (replaying() && (!modules.empty() || !output().empty()))
         fail("use one snapshot or bitcode input");
-    if (replaying() && backend() == "svf")
-        fail("svf backend requires a live PTA; use bitcode instead of -client-load");
+    for (const std::string& name : selectedBackends())
+        validateBackend(name);
+    if (batching() && client().empty())
+        fail("multi-backend mode requires -alias-client");
+    if (batching() && reportPrefix().empty())
+        fail("multi-backend mode requires -client-report-prefix");
+    if (batching() && !reports().empty())
+        fail("use client-report-prefix instead of client-report in "
+             "multi-backend mode");
+    if (batching() && !output().empty())
+        fail("client-save is not supported in multi-backend mode");
     std::vector<std::string> paths = modules;
     for (const auto& path : {input(), output(), reports()})
     {
@@ -61,9 +156,109 @@ void validate(const std::vector<std::string>& modules)
         paths.push_back(path);
     }
 }
+
+void runBatch(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
+              double irSeconds, double ptaSeconds)
+{
+    const std::vector<std::string> names = selectedBackends();
+    const ModelKind kind =
+        client() == "uaf" ? ModelKind::Uaf : ModelKind::Taint;
+    uint64_t completed = 0;
+
+    for (unsigned repeat = 1; repeat <= repeats(); ++repeat)
+    {
+        auto modelStart = Clock::now();
+        Times modelTimes;
+        Model model =
+            replaying() ? load(input()) : extract(*pta, kind, modelTimes);
+        const double loading = replaying() ? seconds(modelStart) : 0;
+        verifyModel(model, pta);
+        const double modelSeconds = seconds(modelStart);
+
+        const size_t shift = (repeat - 1) % names.size();
+        for (size_t position = 0; position < names.size(); ++position)
+        {
+            const std::string& name = names[(position + shift) % names.size()];
+            const std::string report = batchReport(repeat, name);
+            auto backendStart = Clock::now();
+            Times times;
+            std::ofstream file(report);
+            if (!file)
+                fail("cannot open report " + report);
+            analyze(model, pta, client() == "uaf", name, device(), tile(),
+                    verify(), file, times);
+            file.close();
+            if (!file)
+                fail("closing report failed");
+
+            const double backendSeconds = seconds(backendStart);
+            const double clientSeconds = modelSeconds + backendSeconds;
+            llvm::json::Object metrics{
+                {"client", client()},
+                {"backend", name},
+                {"repeat", int64_t(repeat)},
+                {"backend_position", int64_t(position + 1)},
+                {"mode", replaying() ? "snapshot" : "live-pta"},
+                {"report_path", report},
+                {"baseline_index", times.baselineIndex},
+                {"cuda_buffer_bytes", int64_t(times.deviceBytes)},
+                {"model_s", modelSeconds},
+                {"model_graph_s", modelTimes.graph},
+                {"model_index_s", modelTimes.index},
+                {"backend_s", backendSeconds},
+                {"client_s", clientSeconds},
+                {"total_s", irSeconds + ptaSeconds + clientSeconds},
+                {"load_s", loading},
+                {"ir_s", irSeconds},
+                {"pta_s", ptaSeconds},
+                {"save_s", 0.0},
+                {"graph_candidates_s", times.graph},
+                {"gpu_kernel_s", times.gpuKernel},
+                {"gpu_copy_s", times.gpuCopy},
+                {"index_s", times.index},
+                {"query_transfer_s", times.query},
+                {"consume_s", times.consume},
+                {"solve_s", times.solve},
+                {"report_s", times.report},
+                {"candidates", int64_t(times.candidates)},
+                {"pairs", int64_t(times.pairs)},
+                {"hits", int64_t(times.hits)},
+                {"tiles", int64_t(times.tiles)},
+                {"reports", int64_t(times.reports)},
+                {"frees", int64_t(model.frees.size())},
+                {"reads", int64_t(model.reads.size())},
+                {"writes", int64_t(model.writes.size())},
+                {"sources", int64_t(model.sources.size())},
+                {"sinks", int64_t(model.sinks.size())}};
+            addPeakMemory(metrics);
+            llvm::errs() << "CLIENT_METRICS "
+                         << llvm::formatv("{0}",
+                                          llvm::json::Value(std::move(metrics)))
+                         << "\n";
+            llvm::errs().flush();
+            ++completed;
+        }
+    }
+
+    llvm::json::Object batch{{"batch_wall_s", seconds(wholeStart)},
+                             {"ir_s", irSeconds},
+                             {"pta_s", ptaSeconds},
+                             {"client_runs", int64_t(completed)},
+                             {"repeats", int64_t(repeats())}};
+    addPeakMemory(batch);
+    llvm::errs() << "CLIENT_BATCH_METRICS "
+                 << llvm::formatv("{0}", llvm::json::Value(std::move(batch)))
+                 << "\n";
+}
+
 void run(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
          double irSeconds, double ptaSeconds)
 {
+    if (batching())
+    {
+        runBatch(pta, wholeStart, irSeconds, ptaSeconds);
+        return;
+    }
     auto start = Clock::now();
     Times t;
     // Explicit client snapshots remain replayable by either checker.
@@ -72,19 +267,7 @@ void run(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
         kind = ModelKind::Both;
     Model m = replaying() ? load(input()) : extract(*pta, kind, t);
     double loading = replaying() ? seconds(start) : 0;
-    if (pta && verify())
-    {
-        for (auto a = m.index.pointerGroup.begin();
-             a != m.index.pointerGroup.end(); ++a)
-            for (auto b = a; b != m.index.pointerGroup.end(); ++b)
-            {
-                bool native = nativeMayAlias(*pta, a->first, b->first);
-                if (native != m.index.alias(a->second, b->second))
-                    fail("snapshot differs from SVF alias at nodes " +
-                         std::to_string(a->first) + "," +
-                         std::to_string(b->first));
-            }
-    }
+    verifyModel(m, pta);
     double writing = 0;
     if (!output().empty())
     {
@@ -120,9 +303,6 @@ void run(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
             fail("closing report failed");
     }
     double elapsed = seconds(start), total = seconds(wholeStart);
-    llvm::json::Object unknown;
-    for (auto& [name, n] : m.unknownCalls)
-        unknown[name] = int64_t(n);
     llvm::json::Object metrics{{"client", client()},
                                {"backend", backend()},
                                {"mode", replaying() ? "snapshot" : "live-pta"},
@@ -152,12 +332,8 @@ void run(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
                                {"writes", int64_t(m.writes.size())},
                                {"sources", int64_t(m.sources.size())},
                                {"sinks", int64_t(m.sinks.size())},
-                               {"unknown_calls", std::move(unknown)}};
-#ifdef __linux__
-    struct rusage usage;
-    if (!getrusage(RUSAGE_SELF, &usage))
-        metrics["wpa_peak_rss_bytes"] = int64_t(usage.ru_maxrss) * 1024;
-#endif
+                               {"unknown_calls", unknownCalls(m)}};
+    addPeakMemory(metrics);
     llvm::errs() << "CLIENT_METRICS "
                  << llvm::formatv("{0}", llvm::json::Value(std::move(metrics)))
                  << "\n";

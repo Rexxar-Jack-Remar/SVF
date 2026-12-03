@@ -39,6 +39,12 @@ CSV_FIELDS = [
     "exit_code",
     "timed_out",
     "wall_s",
+    "batch_wall_s",
+    "backend_position",
+    "model_s",
+    "model_graph_s",
+    "model_index_s",
+    "backend_s",
     "client_s",
     "total_s",
     "ir_s",
@@ -263,12 +269,17 @@ def execute(
     }
 
 
-def read_metric(path: pathlib.Path, prefix: str) -> dict[str, Any] | None:
+def read_metrics(path: pathlib.Path, prefix: str) -> list[dict[str, Any]]:
     values = []
     with path.open(errors="replace") as stream:
         for line in stream:
             if line.startswith(prefix):
                 values.append(json.loads(line[len(prefix) :]))
+    return values
+
+
+def read_metric(path: pathlib.Path, prefix: str) -> dict[str, Any] | None:
+    values = read_metrics(path, prefix)
     if len(values) != 1:
         return None
     return values[0]
@@ -348,6 +359,162 @@ def run_bitcode(bitcode, settings, run_dir, ptas):
                     row["status"] = "missing_client_metrics"
         return row
 
+    def run_client_batch(pta, reads, client):
+        label = f"{stem}.{pta}.{client}.batch"
+        report_prefix = run_dir / "reports" / f"{stem}.{pta}.{client}"
+        args = [
+            "-" + pta,
+            *reads,
+            f"-alias-client={client}",
+            f"-client-backends={','.join(settings['backends'])}",
+            f"-client-repeats={settings['repeats']}",
+            f"-client-device={settings['cuda_device']}",
+            f"-client-tile={settings['tile']}",
+            f"-client-report-prefix={report_prefix}",
+        ]
+        cache = ""
+        if settings["reuse_index_cache"] and any(
+            backend in ("bitmap", "pestrie") for backend in settings["backends"]
+        ):
+            cache = str(run_dir / "index-cache")
+            args.append(f"-client-index-cache={cache}")
+
+        command = [settings["wpa"], *args, str(bitcode)]
+        stdout = run_dir / "logs" / f"{label}.stdout.log"
+        stderr = run_dir / "logs" / f"{label}.stderr.log"
+        announce_command(command)
+        result = execute(
+            command, stdout, stderr, common["timeout_s"], common["memory_limit_bytes"]
+        )
+        command_value = command_text(command)
+        phases = read_metric(stderr, "PTA_FILE_METRICS ") if readback else None
+        batch_metrics = read_metric(stderr, "CLIENT_BATCH_METRICS ")
+        client_metrics = read_metrics(stderr, "CLIENT_METRICS ")
+
+        batch_status = result["status"]
+        batch_error = ""
+        if result["status"] == "ok" and batch_metrics is None:
+            batch_status = "missing_batch_metrics"
+        if readback and result["status"] == "ok" and phases is None:
+            batch_status = "missing_pta_metrics"
+
+        expected = []
+        for repeat in range(1, settings["repeats"] + 1):
+            shift = (repeat - 1) % len(settings["backends"])
+            order = settings["backends"][shift:] + settings["backends"][:shift]
+            expected.extend(
+                (repeat, backend, position)
+                for position, backend in enumerate(order, start=1)
+            )
+
+        by_key = {}
+        for metric in client_metrics:
+            key = (int(metric.get("repeat", 0)), metric.get("backend", ""))
+            if key in by_key:
+                batch_status = "duplicate_client_metrics"
+                batch_error = f"duplicate CLIENT_METRICS for repeat/backend {key}"
+            by_key[key] = metric
+        missing = [(repeat, backend) for repeat, backend, _ in expected
+                   if (repeat, backend) not in by_key]
+        if missing and result["status"] == "ok":
+            batch_status = "missing_client_metrics"
+            batch_error = "missing CLIENT_METRICS for " + ", ".join(
+                f"r{repeat}/{backend}" for repeat, backend in missing
+            )
+
+        batch_row = {
+            **common,
+            **result,
+            "record_type": "batch",
+            "client": client,
+            "pta": pta,
+            "status": batch_status,
+            "error": batch_error,
+            "batch_wall_s": result["wall_s"],
+            "command": command_value,
+            "stdout_path": str(stdout),
+            "stderr_path": str(stderr),
+            "report_path": "",
+            "mode": "pta-readback" if readback else "live-pta",
+            "ander_path": str(ander) if readback else "",
+            "vfs_path": str(vfs) if readback and pta == "vfspta" else "",
+            "index_cache_path": cache,
+        }
+        if batch_metrics:
+            batch_row.update(
+                {k: v for k, v in batch_metrics.items() if k in CSV_FIELDS}
+            )
+        batch_row["batch_wall_s"] = result["wall_s"]
+        if phases:
+            batch_row.update(phases)
+            batch_row["pta_init_finalize_s"] = (
+                batch_row["pta_s"] - batch_row["pta_restore_s"]
+            )
+        elif batch_metrics:
+            batch_row["pta_compute_s"] = batch_row["pta_s"]
+        yield batch_row
+
+        reference = None
+        for repeat, backend, position in expected:
+            metric = by_key.get((repeat, backend))
+            report = run_dir / "reports" / f"{stem}.{pta}.{client}.{backend}.r{repeat}.jsonl"
+            row = {
+                **common,
+                "record_type": "client",
+                "client": client,
+                "backend": backend,
+                "repeat": repeat,
+                "pta": pta,
+                "status": "ok" if metric else (
+                    "batch_failed" if result["status"] != "ok" else "missing_client_metrics"
+                ),
+                "error": "" if metric else batch_error,
+                "exit_code": 0 if metric else result["exit_code"],
+                "timed_out": False if metric else result["timed_out"],
+                "wall_s": "",
+                "batch_wall_s": result["wall_s"],
+                "backend_position": position,
+                "command": command_value,
+                "stdout_path": str(stdout),
+                "stderr_path": str(stderr),
+                "report_path": str(report),
+                "mode": "pta-readback" if readback else "live-pta",
+                "ander_path": str(ander) if readback else "",
+                "vfs_path": str(vfs) if readback and pta == "vfspta" else "",
+                "index_cache_path": cache,
+            }
+            if phases:
+                row.update(phases)
+                row["pta_init_finalize_s"] = row["pta_s"] - row["pta_restore_s"]
+            if metric:
+                row.update(
+                    {
+                        k: v
+                        for k, v in metric.items()
+                        if k in CSV_FIELDS and k != "mode"
+                    }
+                )
+                if not readback:
+                    row["pta_compute_s"] = row["pta_s"]
+                metric_report = pathlib.Path(metric.get("report_path", report))
+                row["report_path"] = str(metric_report)
+                if metric_report.is_file():
+                    row["report_sha256"], row["report_bytes"] = digest(metric_report)
+                    value = tuple(
+                        row[k] for k in ("report_sha256", "candidates", "pairs", "hits", "reports")
+                    )
+                    if reference is None:
+                        reference = value
+                    row["reference_sha256"] = reference[0]
+                    row["report_match"] = reference[0] == value[0]
+                    if reference != value:
+                        row["status"] = (
+                            "report_mismatch" if not row["report_match"] else "counts_mismatch"
+                        )
+                else:
+                    row["status"] = "missing_report"
+            yield row
+
     if prepare:
         export_pta = ptas[-1]
         args = ["-" + export_pta, f"-write-ander={ander}"]
@@ -374,44 +541,7 @@ def run_bitcode(bitcode, settings, run_dir, ptas):
             if pta == "vfspta":
                 reads.append(f"-read-vfs={vfs}")
         for client in settings["clients"]:
-            reference = None
-            for repeat in range(1, settings["repeats"] + 1):
-                for backend in settings["backends"]:
-                    label = f"{stem}.{pta}.{client}.{backend}.r{repeat}"
-                    report = run_dir / "reports" / f"{label}.jsonl"
-                    args = [
-                        "-" + pta, *reads, f"-alias-client={client}", f"-client-backend={backend}",
-                        f"-client-device={settings['cuda_device']}",
-                        f"-client-tile={settings['tile']}", f"-client-report={report}",
-                    ]
-                    cache = ""
-                    if settings["reuse_index_cache"] and backend in ("bitmap", "pestrie"):
-                        cache = str(run_dir / "index-cache")
-                        args.append(f"-client-index-cache={cache}")
-                    row = run(
-                        label, args, record_type="client", client=client, backend=backend,
-                        repeat=repeat, pta=pta, mode="pta-readback" if readback else "live-pta",
-                        ander_path=str(ander) if readback else "",
-                        vfs_path=str(vfs) if readback and pta == "vfspta" else "",
-                        index_cache_path=cache, report_path=str(report),
-                    )
-                    if row["status"] == "ok":
-                        if readback:
-                            row["pta_init_finalize_s"] = row["pta_s"] - row["pta_restore_s"]
-                        else:
-                            row["pta_compute_s"] = row["pta_s"]
-                        if report.is_file():
-                            row["report_sha256"], row["report_bytes"] = digest(report)
-                            result = tuple(row[k] for k in ("report_sha256", "candidates", "pairs", "hits", "reports"))
-                            if reference is None:
-                                reference = result
-                            row["reference_sha256"] = reference[0]
-                            row["report_match"] = reference[0] == result[0]
-                            if reference != result:
-                                row["status"] = "report_mismatch" if not row["report_match"] else "counts_mismatch"
-                        else:
-                            row["status"] = "missing_report"
-                    yield row
+            yield from run_client_batch(pta, reads, client)
 
 
 def main() -> int:
@@ -464,7 +594,8 @@ def main() -> int:
             for row in run_bitcode(bitcode, settings, run_dir, batch):
                 writer.writerow(row)
                 stream.flush()
-                print(json.dumps({"command": row["command"]}), file=commands, flush=True)
+                if row["record_type"] in ("prepare", "batch") and row["command"]:
+                    print(json.dumps({"command": row["command"]}), file=commands, flush=True)
                 records += 1
                 failures += row["status"] != "ok"
     print(f"run directory: {run_dir}")
