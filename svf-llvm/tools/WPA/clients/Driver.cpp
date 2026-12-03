@@ -167,19 +167,20 @@ void runBatch(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
 
     for (unsigned repeat = 1; repeat <= repeats(); ++repeat)
     {
-        auto modelStart = Clock::now();
-        Times modelTimes;
-        Model model =
-            replaying() ? load(input()) : extract(*pta, kind, modelTimes);
-        const double loading = replaying() ? seconds(modelStart) : 0;
-        verifyModel(model, pta);
-        const double modelSeconds = seconds(modelStart);
-
         const size_t shift = (repeat - 1) % names.size();
         for (size_t position = 0; position < names.size(); ++position)
         {
             const std::string& name = names[(position + shift) % names.size()];
             const std::string report = batchReport(repeat, name);
+            auto clientStart = Clock::now();
+            auto modelStart = Clock::now();
+            Times modelTimes;
+            Model model =
+                replaying() ? load(input()) : extract(*pta, kind, modelTimes);
+            const double loading = replaying() ? seconds(modelStart) : 0;
+            verifyModel(model, pta);
+            const double modelSeconds = seconds(modelStart);
+
             auto backendStart = Clock::now();
             Times times;
             std::ofstream file(report);
@@ -192,7 +193,7 @@ void runBatch(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
                 fail("closing report failed");
 
             const double backendSeconds = seconds(backendStart);
-            const double clientSeconds = modelSeconds + backendSeconds;
+            const double clientSeconds = seconds(clientStart);
             llvm::json::Object metrics{
                 {"client", client()},
                 {"backend", name},
