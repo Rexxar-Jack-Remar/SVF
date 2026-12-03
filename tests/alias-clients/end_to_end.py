@@ -168,8 +168,8 @@ def effective_config(args: argparse.Namespace, config: dict[str, Any]) -> dict[s
         raise ValueError(f"unsupported clients: {', '.join(invalid_clients)}")
 
     repeats = int(choose("repeats", 1))
-    timeout_s = float(choose("timeout_s", 300))
-    memory_limit_gb = float(choose("memory_limit_gb", 0))
+    timeout_s = float(choose("timeout_s", 43200))
+    memory_limit_gb = float(choose("memory_limit_gb", 128))
     tile = int(choose("tile", 1048576))
     cuda_device = int(choose("cuda_device", 0))
     if repeats < 1 or timeout_s <= 0 or memory_limit_gb < 0 or tile < 1:
