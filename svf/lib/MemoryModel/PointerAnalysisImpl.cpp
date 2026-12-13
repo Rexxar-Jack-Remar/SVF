@@ -497,7 +497,8 @@ void BVDataPTAImpl::readAndSetObjFieldSensitivity(std::ifstream& F, const std::s
  * It populates BVDataPTAImpl with the points-to data, and updates SVFIR with
  * the SVFIR offset nodes created during Andersen's solving stage.
  */
-bool BVDataPTAImpl::readFromFile(const string& filename)
+bool BVDataPTAImpl::readFromFile(const string& filename,
+                                 bool updateCallGraphAfterLoad)
 {
     PTAFileTimer timer(PTAFileTimer::restoreSeconds);
 
@@ -520,8 +521,8 @@ bool BVDataPTAImpl::readFromFile(const string& filename)
 
     restoreSerializedSVFIRNodes();
 
-    // Update callgraph
-    updateCallGraph(pag->getIndirectCallsites());
+    if (updateCallGraphAfterLoad)
+        updateCallGraph(pag->getIndirectCallsites());
 
     F.close();
     outs() << "\n";

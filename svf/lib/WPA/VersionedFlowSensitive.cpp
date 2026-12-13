@@ -978,18 +978,20 @@ void VersionedFlowSensitive::dumpMeldVersion(MeldVersion &v)
 
 void VersionedFlowSensitive::readPtsFromFile(const std::string& filename)
 {
+    // Restore VFS-created nodes before initializing the auxiliary Andersen.
+    // Its indirect-call resolution can allocate DummyVal nodes, and those
+    // allocations must not take IDs reserved by the VFS snapshot's GEP map.
+    if (!ReadVFS().empty() && !filename.empty() &&
+            !readFromFile(filename, false))
+    {
+        SVFUtil::errs() << "cannot read VFS input " << filename << "\n";
+        std::exit(EXIT_FAILURE);
+    }
+
     /// Initialization for the Solver
     initialize();
     /// Load the pts from file
-    if (!ReadVFS().empty())
-    {
-        if (!readFromFile(filename))
-        {
-            SVFUtil::errs() << "cannot read VFS input " << filename << "\n";
-            std::exit(EXIT_FAILURE);
-        }
-    }
-    else if (!filename.empty())
+    if (ReadVFS().empty() && !filename.empty())
     {
         PTAFileTimer timer(PTAFileTimer::restoreSeconds);
         SVFUtil::outs() << "Loading versioned pointer analysis results from '" << filename << "'...";
