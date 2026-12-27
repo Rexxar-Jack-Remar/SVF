@@ -2,6 +2,12 @@
 #include "Model.h"
 namespace clients
 {
+// Initialize the driver without creating a device context.
+double initializeCudaDriver();
+
+// Call only after all CUDA resources for the current run have been released.
+void resetCudaDevice();
+
 class GpuIndex
 {
     struct State;

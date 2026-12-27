@@ -66,7 +66,7 @@ struct Times
     double graph = 0, index = 0, query = 0, consume = 0, solve = 0, report = 0;
     std::string baselineIndex = "none";
     uint64_t deviceBytes = 0;
-    double gpuKernel = 0, gpuCopy = 0;
+    double cudaInit = 0, gpuKernel = 0, gpuCopy = 0;
     uint64_t candidates = 0, pairs = 0, hits = 0, tiles = 0, reports = 0;
 };
 enum class ModelKind { Uaf, Taint, Both };

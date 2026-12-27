@@ -88,6 +88,7 @@ def main():
                         if backend in ("bitmap","pestrie"):
                             args.append(f"-client-index-cache={base / 'cache'}")
                         parsed = client_metrics(run(args))
+                        assert (parsed["cuda_driver_init_s"] > 0) == (backend == "cuda")
                         for field in ("candidates","pairs","hits","reports"):
                             assert parsed[field] == reference_metrics[field], (client,name,backend,tile,field)
                         if tile == 7 and backend in ("bitmap","pestrie"):
@@ -125,6 +126,25 @@ def main():
                 actual = report.read_bytes()
                 assert actual and expected.setdefault(client, actual) == actual, (client,"function order")
         print("stable function-order reports", flush=True)
+        if "cuda" in cfg.backends:
+            batch = run([cfg.wpa, f"-{cfg.pta}", "-alias-client=taint",
+                         "-client-backends=cpu,cuda", "-client-repeats=2",
+                         f"-client-report-prefix={base / 'batch'}", bc])
+            rows = [json.loads(line.removeprefix("CLIENT_METRICS "))
+                    for line in batch.stderr.splitlines() if line.startswith("CLIENT_METRICS ")]
+            summaries = [json.loads(line.removeprefix("CLIENT_BATCH_METRICS "))
+                         for line in batch.stderr.splitlines() if line.startswith("CLIENT_BATCH_METRICS ")]
+            assert len(summaries) == 1
+            assert 0 < summaries[0]["cuda_driver_init_s"] <= summaries[0]["batch_wall_s"]
+            assert [(r["repeat"], r["backend"]) for r in rows] == [
+                (1, "cpu"), (1, "cuda"), (2, "cuda"), (2, "cpu")]
+            for row in rows:
+                assert "cuda_driver_init_s" not in row
+                init = row["cuda_init_s"]
+                assert 0 <= init <= row["index_s"] <= row["backend_s"] <= row["client_s"]
+                assert (init > 0) == (row["backend"] == "cuda")
+                assert pathlib.Path(row["report_path"]).read_bytes() == expected["taint"]
+            print("repeated CUDA initialization and reports", flush=True)
         if cfg.pta == "vfspta":
             ander_pts = base / "ander.pts"
             vfs_pts = base / "vfs.pts"

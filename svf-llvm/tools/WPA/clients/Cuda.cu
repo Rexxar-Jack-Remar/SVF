@@ -1,5 +1,6 @@
 #include "Cuda.h"
 #include <algorithm>
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 namespace clients
@@ -85,6 +86,26 @@ __global__ void answerPairs(uint64_t n, uint64_t base, Id count, const Id* rows,
     }
 }
 } // namespace
+double initializeCudaDriver()
+{
+    const auto start = Clock::now();
+    const CUresult result = cuInit(0);
+    const double elapsed = seconds(start);
+    if (result != CUDA_SUCCESS)
+    {
+        const char* message = nullptr;
+        cuGetErrorString(result, &message);
+        fail("cuInit failed: " +
+             (message ? std::string(message) : std::to_string(result)));
+    }
+    return elapsed;
+}
+
+void resetCudaDevice()
+{
+    check(cudaDeviceReset());
+}
+
 struct GpuIndex::State
 {
     Buffer<Range> ranges;
@@ -98,7 +119,10 @@ GpuIndex::GpuIndex(const Index& index, const std::vector<Id>& groups, Id device,
                    Id tile, Times& times)
     : state(new State)
 {
+    // CUDA 12+ initializes the primary context during cudaSetDevice.
+    const auto initStart = Clock::now();
     check(cudaSetDevice(device));
+    times.cudaInit = seconds(initStart);
     state->times = &times;
     check(cudaEventCreate(&state->before));
     check(cudaEventCreate(&state->after));

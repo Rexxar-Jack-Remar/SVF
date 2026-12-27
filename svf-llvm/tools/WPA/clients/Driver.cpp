@@ -1,10 +1,14 @@
 #include "Driver.h"
 #include "Query.h"
+#ifdef SVF_CLIENT_CUDA
+#    include "Cuda.h"
+#endif
 #include "Util/CommandLine.h"
 #include "llvm/Support/JSON.h"
 #ifdef __linux__
 #    include <sys/resource.h>
 #endif
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -158,9 +162,9 @@ void validate(const std::vector<std::string>& modules)
 }
 
 void runBatch(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
-              double irSeconds, double ptaSeconds)
+              double irSeconds, double ptaSeconds,
+              const std::vector<std::string>& names, double cudaDriverSeconds)
 {
-    const std::vector<std::string> names = selectedBackends();
     const ModelKind kind =
         client() == "uaf" ? ModelKind::Uaf : ModelKind::Taint;
     uint64_t completed = 0;
@@ -194,6 +198,12 @@ void runBatch(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
 
             const double backendSeconds = seconds(backendStart);
             const double clientSeconds = seconds(clientStart);
+#ifdef SVF_CLIENT_CUDA
+            // analyze() has destroyed the query buffers. Charge context creation
+            // to each run, but keep the reset outside the per-client timers.
+            if (name == "cuda")
+                resetCudaDevice();
+#endif
             llvm::json::Object metrics{
                 {"client", client()},
                 {"backend", name},
@@ -214,6 +224,7 @@ void runBatch(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
                 {"pta_s", ptaSeconds},
                 {"save_s", 0.0},
                 {"graph_candidates_s", times.graph},
+                {"cuda_init_s", times.cudaInit},
                 {"gpu_kernel_s", times.gpuKernel},
                 {"gpu_copy_s", times.gpuCopy},
                 {"index_s", times.index},
@@ -242,6 +253,7 @@ void runBatch(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
     }
 
     llvm::json::Object batch{{"batch_wall_s", seconds(wholeStart)},
+                             {"cuda_driver_init_s", cudaDriverSeconds},
                              {"ir_s", irSeconds},
                              {"pta_s", ptaSeconds},
                              {"client_runs", int64_t(completed)},
@@ -255,9 +267,17 @@ void runBatch(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
 void run(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
          double irSeconds, double ptaSeconds)
 {
+    const auto names = selectedBackends();
+    double cudaDriverSeconds = 0;
+#ifdef SVF_CLIENT_CUDA
+    // Separate process-wide driver setup from the fresh context in each run.
+    if (!client().empty() &&
+        std::find(names.begin(), names.end(), "cuda") != names.end())
+        cudaDriverSeconds = initializeCudaDriver();
+#endif
     if (batching())
     {
-        runBatch(pta, wholeStart, irSeconds, ptaSeconds);
+        runBatch(pta, wholeStart, irSeconds, ptaSeconds, names, cudaDriverSeconds);
         return;
     }
     auto start = Clock::now();
@@ -316,6 +336,8 @@ void run(SVF::BVDataPTAImpl* pta, Clock::time_point wholeStart,
                                {"pta_s", ptaSeconds},
                                {"save_s", writing},
                                {"graph_candidates_s", t.graph},
+                               {"cuda_driver_init_s", cudaDriverSeconds},
+                               {"cuda_init_s", t.cudaInit},
                                {"gpu_kernel_s", t.gpuKernel},
                                {"gpu_copy_s", t.gpuCopy},
                                {"index_s", t.index},

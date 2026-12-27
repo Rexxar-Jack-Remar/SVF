@@ -86,6 +86,7 @@ stderr 的 `CLIENT_METRICS` JSON 包含耗时、查询数、事件数及结果�
 | `client_s`，`snapshot` | 从打开已保存的快照开始，包含加载、候选选择、查询、求解和报告。事件提取与 Cactus 索引构建已在快照准备时执行 |
 | `total_s`、`ir_s`、`pta_s` | 从 WPA 启动后的入口到报告关闭，以及 IR 准备与指针分析用时。脚本另测子进程完整 wall time |
 | `load_s`、`save_s`、`graph_candidates_s`、`index_s` | 快照加载与保存、图和候选准备、后端索引和设备初始化。单独保存快照时输出 `CLIENT_PREPARE` |
+| `cuda_init_s` | 主机端调用 `cudaSetDevice` 的耗时，CUDA 12 及以上版本在这里初始化主上下文。该项已包含在 `index_s` 和 `client_s` 内，其他后端为 0 |
 | `query_transfer_s`、`consume_s` | 批次提交及逐对查询和回传、host 消费。若开启逐对验证，验证也占用 CPU 时间 |
 | `gpu_kernel_s`、`gpu_copy_s` | CUDA event 测得的 kernel 时间，以及上传数组和答案回传的 host 耗时。这些是前述阶段的子项 |
 | `solve_s`、`report_s` | 传播、控制流见证构造，以及报告编码和写入。总时间还包含关闭文件、释放资源等开销 |
@@ -117,7 +118,9 @@ bash tests/run-uaf.sh
 bash tests/run-taint.sh
 ```
 
-每个脚本先跑完全部程序的 Andersen，再跑 VFS。四个后端共用已导出的 PTA 文件。每个 client 的两种 PTA 数据写入同一个 `work/<client>-<时间戳>/results.csv`。自定义目录可设置 `BC_DIR` 和 `PTA_DIR`，其他实验参数可直接追加，例如 `bash tests/run-taint.sh --cuda-device 1 --repeats 3`。
+每个脚本先跑完全部程序的 Andersen，再跑 VFS。脚本默认只运行 CPU 和 CUDA，各一轮。每个 client 的两种 PTA 数据写入同一个 `work/<client>-<时间戳>/results.csv`。自定义目录可设置 `BC_DIR` 和 `PTA_DIR`，其他实验参数可直接追加，例如 `bash tests/run-taint.sh --cuda-device 1 --repeats 3`。
+
+同一个程序、PTA 和 client 的各轮在同一个 WPA 进程内共享 PTA，轮换后端顺序，每次独立构建 client 模型。每轮 CUDA 都在计时内创建主上下文并上传索引。释放查询资源、关闭报告并停止本轮计时后，WPA 调用 `cudaDeviceReset()` 销毁主上下文。重置耗时计入 `batch_wall_s`，不计入单轮的 `backend_s`、`client_s` 或 `total_s`。进程和驱动仍可能保留缓存，各轮初始化时间可能不同。
 
 `tests/alias-clients/end_to_end.py` 接收一个只包含 `.bc` 文件的目录，默认运行 UAF 和 taint 两个 client 以及 `cpu`、`cuda`、`bitmap`、`pestrie` 四个后端。每次运行在项目根目录的 `work/<run-name>/` 下保存配置、实际命令、标准输出、标准错误、报告、PTA 文件、可选基线索引和 `results.csv`。CSV 同时记录 `client_s`、`total_s`、峰值 RSS、超时、退出状态、报告摘要和命令字符串。
 
@@ -133,7 +136,8 @@ bash tests/run-taint.sh
 | --- | --- |
 | 每个 bitcode 的一次性准备 | `prepare` 行的 `wall_s` 为整个导出进程用时。`ir_s` 为 IR 准备，`pta_export_s` 为各段文件写入，`pta_compute_s` 为 PTA 阶段扣除写文件，含初始化、求解与收尾。双导出时这行包含两个 PTA。 |
 | 读回和初始化 | `mode=pta-readback` 的 client 行中，`pta_s` 为整个 PTA 恢复阶段，`pta_restore_s` 包含读文件、恢复 points-to 和相应调用图更新，剩余时间记录为 `pta_init_finalize_s`。`ir_s` 单列。 |
-| 完整 client | `client_s` 从选定 client 开始建模计到报告关闭，包括后端索引、查询、求解和报告。`wall_s` 是该次命令的外部时间，读回模式包含 IR 与 PTA 恢复。新进程直接求解到报告的实测时间可从 `--no-prepare` 的 `wall_s` 取得。 |
+| 单轮 client | `client_s` 从选定 client 开始建模计到报告关闭，包括后端初始化、查询、求解和报告。批量模式的 `total_s` 为 `ir_s + pta_s + client_s`。 |
+| 整个批次 | `batch_wall_s` 是整个 WPA 子进程的外部用时，覆盖 IR、PTA、所有后端和所有轮次，包括 CUDA 上下文重置。各 client 行共享这个值。 |
 
 
 ```bash
