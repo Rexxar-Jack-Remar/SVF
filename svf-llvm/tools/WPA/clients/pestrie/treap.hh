@@ -21,6 +21,8 @@
 struct TreapNode
 {
   int rkey;                                // A random key used to maintain the heap property
+  int max_y2;                              // Maximum upper bound in this subtree
+  int max_x2;                              // Maximum right bound of rectangles
   struct VLine* data;                      // Pointer to the actual shape data
   struct TreapNode *left, *right;
 
@@ -31,8 +33,9 @@ public:
 
 // Standard procedures for operating treap
 VLine* find_treap( TreapNode*, int );
+Rectangle* find_rectangle_treap( TreapNode*, int, int );
 TreapNode* insert_treap( TreapNode*, VLine* );
-TreapNode* remove_treap( TreapNode*, int );
+TreapNode* remove_treap( TreapNode*, VLine* );
 void inorder_treap( TreapNode*, VECTOR(VLine*)& );
 void clean_treap( TreapNode* );
 

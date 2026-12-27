@@ -32,7 +32,9 @@ std::string cacheKey(const Index& index)
         hash.update(llvm::ArrayRef<uint8_t>(
             reinterpret_cast<const uint8_t*>(&n), sizeof(n)));
     };
-    hash.update("svf-alias-baselines-21d73b4-v1");
+    // v2 fixes PesTrie treap deletion and point lookup, so indexes produced by
+    // earlier binaries are stale.
+    hash.update("svf-alias-baselines-21d73b4-v2");
     append(index.objects.size());
     hash.update(llvm::ArrayRef<uint8_t>(
         reinterpret_cast<const uint8_t*>(index.objects.data()),

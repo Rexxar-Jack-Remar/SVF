@@ -130,9 +130,7 @@ SegTree::query_point( int x, int y )
 	if ( y <= pl->y2 ) return true;
       }
       else {
-	// pl->get_type() == SIG_RECT
-	Rectangle* r = (Rectangle*)pl;
-	if ( r->x1 <= x && x <= r->x2 && y <= r->y2 ) 
+	if ( find_rectangle_treap( p->rects, x, y ) != NULL )
 	  return true;
       }
     }
@@ -207,7 +205,7 @@ SegTree::flush_left_shapes()
 	
 	if ( x1 != i ) {
 	  // We first remove this figure
-	  segNode->rects = remove_treap( segNode->rects, r->y1 );
+	  segNode->rects = remove_treap( segNode->rects, r );
 	
 	  // Insert again
 	  SegTreeNode* p = get_unit_node(x1);
